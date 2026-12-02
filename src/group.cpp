@@ -608,13 +608,9 @@ void Group::tickLinks(uint64_t now) {
 			continue;
 		}
 		const bool fast = now < l.createdMs + static_cast<uint64_t>(popt_.punchSecs) * 1000;
-		if (!fast && !l.failNoticed && l.inMembers) {
-			l.failNoticed = true;
-			std::string how = coordReachable()
-				? std::string("; chat goes through the ") + (rep_.viaServer ? "server" : "host")
-				: "";
-			note(CLR_RED, "✗", "no direct path to " + l.peer.name + how);
-		}
+		// Past the punch time: shown as "no direct path" in /who and /status
+		// only; the chat carries on through the coordinator.
+		if (!fast) l.failNoticed = true;
 		if (now < l.nextProbeMs) continue;
 		if (l.inbound) sendPair(l, MsgType::Probe, l.addr, ++l.probeSeq);
 		else for (const auto& t : l.targets) sendPair(l, MsgType::Probe, t.addr, ++l.probeSeq);
