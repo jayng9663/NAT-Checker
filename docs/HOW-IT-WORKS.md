@@ -1,6 +1,6 @@
 # How nat_check works
 
-A command-line tool for Linux that tells you what kind of NAT sits between your machine and the internet, and whether two machines on different networks can talk to each other directly. For the first part it sends STUN Binding Requests to a pool of public STUN servers, compares the public address each one sees, and asks the servers that support it to answer from a different IP or port to find out what the NAT lets back in. For the second, `nat_check peer` runs on both machines, the two people swap a short code, and the tool hole-punches between them and measures the path. One static binary, no dependencies, no configuration file, nothing relayed.
+A command-line tool for Linux that tells you what kind of NAT sits between your machine and the internet, and whether two machines on different networks can talk to each other directly. For the first part it sends STUN Binding Requests to a pool of public STUN servers, compares the public address each one sees, and asks the servers that support it to answer from a different IP or port to find out what the NAT lets back in. For the second, `nat_check peer` runs on both machines, the two people swap a short code, and the tool hole-punches between them and measures the path. For more than two, `nat_check group` opens a chat room for up to 8 networks that is also a live test of every direct path between them. One static binary, no dependencies, no configuration file, and test traffic is never relayed.
 
 ## Example run
 
@@ -94,6 +94,8 @@ And a peer test between a home PC and a cloud VM (the report from the home side;
 - **IPv6** (`-6`) and **JSON** output (`--json`) for scripts and monitoring
 - **`nat_check peer`**: hole punching between two networks with a copy-paste code, a prediction from both NAT types, a per-direction verdict, RTT, jitter and **one-way** packet loss
 - Port prediction for Symmetric peers, STUN keepalives while you wait, and LAN addresses only between machines that share a public IP
+- **`nat_check group`**: a plain-text chat room for up to 8 networks that hole-punches every pair and keeps measuring while you chat; `/status` shows the path, RTT, jitter and one-way loss of every pair. Members join and leave at any time, with a short room code through a small introduction server (`nat_check serve`), or with an NC1- group code and no server at all
+- `--hide-ip` masks every IPv4 and IPv6 address on screen, for screenshots and demos
 - Hand-written STUN encoder/decoder and CRC-32, checked against the RFC 5769 test vectors and fuzzed under AddressSanitizer; only the C++17 standard library and POSIX sockets
 - Prebuilt fully static x86_64 binary (musl, built in Alpine) on every tagged release
 
@@ -554,7 +556,7 @@ Without `NC1-` and the dashes, the 37 characters decode to 23 bytes:
 | Offset | Bytes | Field | Value |
 |---|---|---|---|
 | 0 | `01` | Format version | 1 |
-| 1 | `04` | Flags | bit 0 IPv6 (no), bit 1 symmetric mapping (no), bit 2 has a LAN address (**yes**) |
+| 1 | `04` | Flags | bit 0 IPv6 (no), bit 1 symmetric mapping (no), bit 2 has a LAN address (**yes**), bit 3 group host (no; set in the code `nat_check group` prints for a group without a server) |
 | 2 | `06` | NAT type | 6 = Port Restricted (0 Unknown, 1 UDP Blocked, 2 Open Internet, 3 Symmetric UDP Firewall, 4 Full Cone, 5 Restricted, 6 Port Restricted, 7 Symmetric) |
 | 3–6 | `5e c0 de 42` | Session token | `0x5EC0DE42`, new for every run |
 | 7–10 | `cb 00 71 05` | Public IP | `203.0.113.5` |
@@ -635,6 +637,179 @@ A side has to know the other's address to send first, and it has to send first u
 | **Restricted / Port Restricted / Sym. UDP FW** | Only you paste | **Both** paste | **Both** paste; Difficult with Port Restricted |
 | **Symmetric** | Only you paste | **Both** paste; Difficult with Port Restricted | **Both** paste; Unlikely |
 
+## Group chat
+
+`nat_check peer` answers the question for two networks. `nat_check group` answers it for up to eight at once, and wraps it in something people actually leave running: a small chat room. Everyone who joins hole-punches to everyone else, every direct link keeps a light ping going, and `/status` shows the current state of every pair. The chat itself rides on the same links.
+
+### Running it
+
+The easy way uses an **introduction server**: `nat_check serve` on any machine with a public IP and an open UDP port (a cheap cloud VM is plenty). It only introduces members to each other; it never sees test traffic.
+
+```bash
+server$ nat_check serve                         # UDP port 3480 by default
+A$      nat_check group -S server.example.com   # opens a room, prints its code
+B$      nat_check group -S server.example.com --join K7Q-4M2
+C$      nat_check group -S server.example.com --join K7Q-4M2
+```
+
+A room code is six characters, so it is easy to read out. Nobody pastes anything back, whatever their NAT type, because every member already talks to the server and the server tells everyone about everyone at the same moment.
+
+Without a server, the first member **hosts**: it prints a long `NC1-` group code and coordinates the room itself.
+
+```bash
+A$ nat_check group                    # Group code : NC1-…
+B$ nat_check group --join NC1-…
+```
+
+That works as long as joiners can reach the host. If the host is behind anything stricter than a Full Cone NAT, its NAT drops a joiner's first packet. The joiner then prints its own code after a few seconds, and the host pastes it into the chat, the same way as in `nat_check peer`, so the host's NAT lets that joiner in.
+
+### What you see
+
+A few lines of setup, then straight into the chat:
+
+```plain
+  Group chat — and a live test of every direct path
+
+  NAT type   : Port Restricted NAT
+  Opening a room on server.example.com...
+  Room code  : K7Q-4M2
+  Others join with: nat_check group -S server.example.com --join K7Q-4M2
+
+  ── room K7Q-4M2 · you are home-pc · /help for commands ──
+  12:21 … waiting for others to join
+  12:21 → lab-vm joined (Port Restricted NAT) · 2 in the room
+  12:21 → cloud-vm joined (Port Restricted NAT) · 3 in the room
+  12:21 ✓ direct link to cloud-vm (public)
+  12:21 lab-vm: ls
+  12:22 you: hello both
+> _
+```
+
+The line you are typing stays at the bottom. Messages and notices print above it, so nothing you type is ever wiped by an incoming line, and everything stays in the terminal's scrollback after you leave. The notices are:
+
+| Notice | Meaning |
+|---|---|
+| `→ name joined (NAT type) · n in the room` | a new member; punching to it starts now |
+| `← name left · n in the room` | it said goodbye, or went quiet for 20 s |
+| `✓ direct link to name (path)` | packets go both ways; the path is `public`, `lan`, `predicted` or `peer-reflexive`, as in the peer test |
+| `! lost the direct link to name` | nothing from it for 15 s; chat to it goes through the server meanwhile |
+| `✗ "text" did not reach name` | six tries over about four seconds, no acknowledgement |
+
+A pair that never gets a direct path gets no notice at all: the chat simply goes through the server for that pair, and `/who` and `/status` show it.
+
+| Key | Action |
+|---|---|
+| Enter | send the line to everyone |
+| ← → Home End, Ctrl-A / Ctrl-E | move |
+| Backspace, Delete | delete a character |
+| Ctrl-U / Ctrl-K / Ctrl-W | delete to the start / to the end / the word before the cursor |
+| ↑ ↓ | the last 100 lines you sent |
+| Ctrl-C, or Ctrl-D on an empty line | leave |
+
+| Command | Shows |
+|---|---|
+| `/status` | every member and pair: path, RTT, jitter, one-way loss (only on your screen) |
+| `/who` | who is here, their NAT type, and how you reach each of them |
+| `/help` | the commands |
+| `/quit` | leave (also `/q`, `/exit`) |
+
+Wide characters (Chinese, emoji) take two columns and long lines scroll sideways. It is plain ANSI on a terminal in raw mode, with no curses library, so the static binary stays dependency-free. When stdin or the output is not a terminal, the chat reads plain lines from stdin instead, so a script can drive it.
+
+### /status
+
+`/status` merges what every member measured into one picture, and prints it only for whoever typed it:
+
+```plain
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  Status
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  A  home-pc          203.0.113.45:45599      Port Restricted NAT  (you)
+  B  lab-vm           203.0.113.45:55034      Port Restricted NAT
+  C  cloud-vm         198.51.100.80:34563     Port Restricted NAT
+
+  Round trip (row's pings to column, last minute)
+              A         B         C
+    A         —         ✗   61.8 ms
+    B         ✗         —   62.4 ms
+    C   61.9 ms   62.3 ms         —
+
+  Pairs
+    A ↔ B  no path (predicted Likely); both reach C, which could relay for them
+    A ↔ C  works   public         RTT 61.8 ms, jitter 0.2 ms, loss A→C 0%  C→A 0%
+    B ↔ C  works   public         RTT 62.4 ms, jitter 0.4 ms, loss B→C 0%  C→B 2%
+
+  Direct paths: 2 of 3 pairs
+```
+
+- **Members** are lettered in the order they joined; `(you)` marks your own line.
+- **Round trip**: each row is that member's pings to the column's member, averaged over the last minute. `1-way` means packets got through in one direction only, `✗` not at all.
+- **Pairs**: the path, RTT, jitter, and the loss of **each direction** on its own. When a pair has no path but both can reach a third member, that member is named, because it could relay for them.
+- **Footers**: if some member's results have not arrived yet, or are more than 20 s old, a line under the summary says so, since those pairs then show only one side's view.
+
+The A ↔ B pair above is a real case: two machines behind the same home router, which does not hairpin, with different routes to each other's LAN (see [Several interfaces, VPN links, host firewalls](#several-interfaces-vpn-links-host-firewalls)). Both still chatted with each other the whole time, through the server.
+
+### How it works
+
+**Coordination.** Every room has one coordinator: the server, or the host when there is none. Members send it a Hello every 5 s. It answers with a Welcome, keeps the member list, and sends that list to everyone every 3 s and whenever it changes. A member that has been silent for 20 s is dropped. The coordinator also passes each member's results on to the others. It never takes part in the test.
+
+**Punching.** When a member shows up in the list, every member starts probing it at the same moment, using the same targets as the peer test: the public address, the LAN address only when both share a public IP, and predicted ports for a Symmetric NAT. Because both sides of every pair start together, nobody has to paste a code. Probes go out every 200 ms for `--punch-time` (60 s), then every 3 s for as long as both stay in the room, so a path that opens later is still found.
+
+**Live measurement.** Each direct link carries one Ping a second each way, the same 28-byte Ping and Pong as the peer test. Each side keeps the last 60:
+
+| Number | How it is computed |
+|---|---|
+| **RTT** | mean of the last 60 answered Pings (one per second, so the last minute) |
+| **Jitter** | mean absolute difference between consecutive RTTs in that window |
+| **Loss, peer → me** | of the peer's last 60 Ping sequence numbers (counted back from the highest one seen), how many never arrived |
+
+Every 5 s each member sends its view of all its links (who it hears, who confirmed hearing it, the path, those numbers) to the coordinator, which forwards it to everyone. `/status` combines them: the loss from A to B comes from what B counted, and the loss from B to A from what A counted. So one-way loss works the same way as in the peer test, but over a sliding window instead of a fixed run.
+
+**Chat.** A chat line goes **directly** to each member that has a working direct link. For a member without one, it is wrapped in a Relay message and sent to the coordinator, which passes it on. That is the only thing the coordinator ever forwards, and only for members of the same room. Each member acknowledges each line; unacknowledged lines are resent every 600 ms, up to 6 times. Duplicates are shown once.
+
+**Leaving.** `/quit` or Ctrl-C sends a Bye directly to every member and to the coordinator (twice, in case one is lost), and everyone sees `← name left` at once. A member whose machine simply disappears is dropped after 20 s. A server closes a room when its last member leaves. If the **host** of a server-less room leaves, the room has no coordinator any more: members with direct links keep chatting, but nobody new can join and nothing can be relayed.
+
+### The introduction server
+
+```plain
+  Introduction server for 'nat_check group'
+  Listening on UDP port 3480 (IPv4)
+  Members join with: nat_check group --server-addr <this host>:3480
+  Make sure the firewall lets UDP in on this port. Ctrl-C stops the server.
+
+  room K7Q-4M2 opened by home-pc (203.0.113.45:45599)
+  room K7Q-4M2: home-pc (203.0.113.45:45599) joined [1/8]
+  room K7Q-4M2: lab-vm (203.0.113.45:55034) joined [2/8]
+  room K7Q-4M2: cloud-vm (198.51.100.80:34563) joined [3/8]
+  room K7Q-4M2: a member left [2/8]
+```
+
+One process serves many rooms (up to 4096) on one UDP port, `-l` to change it from 3480. It keeps everything in memory and writes nothing to disk. A room code is a random 30-bit number written as six Crockford base32 characters, the same alphabet as the peer code, so `k7q4m2` and `K7Q-4M2` are the same room. Run it with `-4` (default) or `-6`; members have to use the same IP version.
+
+### The group wire protocol
+
+Group messages share the peer header (`NCPT`, version 1, type, flags, from token, to token) and add a 4-byte **room id**, then a body. The pair messages (types 1–4) are reused unchanged on every direct link.
+
+| Type | Direction | Body |
+|---|---|---|
+| 5 **Hello** | member → coordinator, every 5 s | the member's name and the same fields as its peer code; flag `0x02` asks a server for a new room |
+| 6 **Welcome** | coordinator → member | none; `from` is the coordinator's token, the room id is the room |
+| 7 **Members** | coordinator → all, every 3 s and on any change | every member's name and peer-code fields, at most 8 |
+| 8 **Start** | — | not used any more; rooms are always open |
+| 9 **Report** | member → coordinator → everyone else, every 5 s | per link: peer token, heard / confirmed / measured flags, path, connect time, the peer test's 7 counters, and Pings expected |
+| 10 **Reject** | coordinator → member | no such room, room full, other IP version, server busy |
+| 11 **Chat** | member → member | message id (4), length (2), UTF-8 text, at most 400 bytes |
+| 12 **ChatAck** | member → member | message id |
+| 13 **Bye** | member → members and coordinator | none |
+| 14 **Relay** | member → coordinator → one member | target token (4), length (2), one whole Chat, ChatAck or Bye |
+
+Every member checks that a coordinator message comes from the coordinator's address, token and room, and that chat comes from a current member. The coordinator only relays a Chat, ChatAck or Bye whose inner sender is the member that sent the Relay. Chat text is cleaned twice, before sending and on arrival: invalid UTF-8, control characters and terminal escape sequences are removed, so nobody can move your cursor or recolour your screen through the chat. Names are cut to 16 printable ASCII characters.
+
+### Scripts and demos
+
+- `--duration <s>` leaves after that many seconds. With `--json` the last status is then printed as one JSON object on stdout (see [JSON output](#json-output)), and the exit status is `0` when every pair had a direct path, `3` when some pair did not.
+- `--hide-ip` replaces every digit of every IPv4 and IPv6 address on screen with `*`, keeping its length, for screenshots and live demos. It works in every mode, including the server's log.
+- `-n <name>` sets the name the others see; the default is the machine's host name.
+
 ---
 
 ## JSON output
@@ -677,6 +852,40 @@ A detection:
 
 A peer test adds `"mode": "peer"`, the `detection` above, `me` and `peer` (NAT type, symmetric mapping, public and LAN address, port delta), `myCode`, `prediction` (`easy`, `likely`, `difficult`, `unlikely` or `impossible`, with the reason), `outbound`, `inbound`, `connected`, `path`, `peerAddress`, `connectMs`, and when connected `mine`, `theirs` (Pings sent, Pongs received, Pings received, `rttMinMs`, `rttAvgMs`, `rttMaxMs`, `jitterMs`), `lossToPeerPct` and `lossFromPeerPct`.
 
+
+A group run with `--json` (with `--duration` for a script) prints the status at the moment it left:
+
+```json
+{
+  "tool": "nat_check",
+  "version": "1.1.0-10-gf00f92d",
+  "mode": "group",
+  "role": "host",
+  "coordinator": "server",
+  "inviteCode": "K7Q-4M2",
+  "members": [
+    { "label": "A", "name": "home-pc", "you": true, "natType": "port-restricted",
+      "symmetricMapping": false,
+      "publicAddress": { "ip": "203.0.113.45", "port": 45599 },
+      "localAddress": { "ip": "192.168.1.100", "port": 45599 } },
+    { "label": "B", "name": "cloud-vm", "you": false, "natType": "port-restricted",
+      "symmetricMapping": false,
+      "publicAddress": { "ip": "198.51.100.80", "port": 34563 },
+      "localAddress": { "ip": "10.0.0.5", "port": 34563 } }
+  ],
+  "pairs": [
+    { "a": "A", "b": "B", "aToB": true, "bToA": true, "connected": true,
+      "path": "public", "prediction": "likely",
+      "rttAbMs": 61.82, "rttBaMs": 61.91, "jitterMs": 0.21,
+      "lossAbPct": 0, "lossBaPct": 0, "relayVia": null, "missingReport": false }
+  ],
+  "complete": true,
+  "allConnected": true
+}
+```
+
+`role` is `host` for whoever opened the room and `member` otherwise; `coordinator` is `server` or `host`. With `--no-detect`, `natType` is `unknown`; with it, a `detection` object like the one above is added. In `pairs`, `rttAbMs` is A's pings to B, `lossAbPct` the loss from A to B, and a value that is not known yet is `null`. `relayVia` names a member both sides can reach when they cannot reach each other, `missingReport` is true when one side's results never arrived, `complete` says whether every member's results were in, and `allConnected` whether every pair had a direct path.
+
 ---
 
 ## Troubleshooting
@@ -711,6 +920,18 @@ No server with a working second address was usable. The NAT type shown is the mo
 
 `-6` runs everything over IPv6 and stops with an error when there is no IPv6 route. Most IPv6 hosts have no NAT, so they show Open Internet or Symmetric UDP Firewall. Few public servers have a second IPv6 address, so filtering is often untested. Both sides of a peer test have to use the same IP version.
 
+### A group pair shows "no path"
+
+The two members still chat, through the server or host, and the other pairs are unaffected. The usual causes are the ones above: two members behind the **same router** without hairpin support (their LAN path is only tried when they share a public IP, and asymmetric routes or host firewalls can still break it), a carrier-grade NAT, or two Symmetric NATs. `/status` names a third member both can reach when there is one. Probing goes on every 3 s, so a path that opens later, for example after a firewall change, shows up as `✓ direct link to …` without restarting.
+
+### "could not join" or "no answer from the server"
+
+- **No answer from the server**: `nat_check serve` is not running there, or the server's firewall (or the cloud provider's security group) does not let UDP in on its port. The default is 3480.
+- **no such room**: a typo in the room code, or the room closed because everyone left. Open a new one.
+- **room full**: eight members already.
+- **other IP version**: everyone in a room has to use the same `-4` / `-6` as whoever opened it.
+- **Without a server**, a joiner that cannot reach a strict host prints its own code after about 8 seconds; the host pastes it into the chat.
+
 ---
 
 ## Security and privacy
@@ -718,7 +939,9 @@ No server with a working second address was usable. The NAT type shown is the mo
 - **The code** contains your public IP and port, your LAN IP and port, and your NAT type. Share it only with the person you are testing with.
 - **Session tokens** are random 32-bit numbers, new for every run; packets with the wrong tokens are dropped. A token is not a cryptographic secret: someone who sees your code could send packets to the test socket while it runs, which could only disturb the measurement.
 - **Traffic**: a few STUN requests, Probes every 200 ms while punching (to at most 256 addresses with port prediction), and the Pings. Nothing is sent to a LAN address unless both sides share a public IP.
-- **Nothing is relayed or logged.** The only third parties contacted are the public STUN servers, which see your public IP like any website does.
+- **Test traffic is never relayed, and nothing is logged.** The only third parties contacted by `nat_check` and `nat_check peer` are the public STUN servers, which see your public IP like any website does.
+- **Group chat is plain text, not encrypted.** It goes directly between members where possible. The coordinator (your own `nat_check serve`, or the host) sees every member's name, addresses, NAT type and link results, and the text of any line it relays. Anyone who learns the room code can join the room while it is open, and joining shows up for everyone. Treat it as a test tool that can also chat, not a private messenger.
+- **Screen safety**: chat text and names from the network are stripped of control characters and escape sequences before they reach your terminal.
 - **Input**: the STUN and peer parsers check every length against the bytes that actually arrived, and both are fuzzed under AddressSanitizer and UndefinedBehaviorSanitizer in CI.
 
 ---
@@ -737,6 +960,14 @@ No server with a working second address was usable. The NAT type shown is the mo
 | `--spray` | 16 when the peer is Symmetric, else 0 | Ports tried either side of the predicted one |
 | Targets | at most 256 | Addresses probed while punching |
 | Result resend | 300 ms | Until the peer's Result arrives |
+| Group: Hello / Report | 5 s / 5 s | Member → coordinator |
+| Group: member list | 3 s | Coordinator → members; a member silent for 20 s is dropped |
+| Group: probes after `--punch-time` | 3 s | For as long as both members stay |
+| Group: live ping | 1 s, window of 60 | Per direct link and direction |
+| Group: link lost | 15 s | No packet from a member |
+| Group: chat resend | 600 ms × 6 | Until every member acknowledges |
+| Group: size | 8 members, 400-byte lines, 16-character names | |
+| Server | port 3480, 4096 rooms | A room closes when empty |
 
 ## Server pools
 
@@ -759,9 +990,10 @@ The numbers are the order in each list. With `-6` the mapping pool is Google, Cl
 
 ## Limits
 
-- **No relay.** When no direct path exists, typically between two Symmetric NATs, nat_check says so but cannot fall back to a relay server.
+- **No relay for tests.** When no direct path exists, typically between two Symmetric NATs, nat_check says so. Only group chat lines are relayed, through the room's coordinator.
 - **One LAN address per code.** Machines with several interfaces may need a different local address (see above).
-- **No rendezvous server.** Codes are swapped by hand.
+- **Codes by hand for `peer`.** `nat_check peer` has no rendezvous server; `nat_check group` with `nat_check serve` does.
+- **One coordinator per room.** If a server-less host leaves, nobody new can join that room.
 - **Classic types only.** The two kinds of symmetric mapping in RFC 4787 are both reported as Symmetric.
 - **Simple port prediction.** A fixed delta and a spray window; NATs that pick ports at random defeat it.
 - **One run is one snapshot.** The result describes the NAT's behaviour toward these servers and this peer at that moment.
@@ -804,12 +1036,14 @@ docker run --rm -v "$PWD:/src" -w /src alpine:3.20 sh -c '
 - address parsing (`host:port`, `[v6]:port`) and JSON escaping
 - the peer code: round trips, every single-character typo, truncation, random input
 - peer messages, RTT statistics, the prediction table and target building
+- group messages (round trips, truncation, garbage), names and chat text sanitising, room codes, combining reports into pairs, and the room logic: joining, leaving, limits, relaying
+- the chat line editor (keys, UTF-8 split across reads, history, sideways scrolling) and the `--hide-ip` filter
 
-`tests/peer_e2e.sh build/nat_check` starts two peer processes on one machine that swap codes through stdin and `--code`, and fails unless both report a two-way path.
+`tests/peer_e2e.sh build/nat_check` starts two peer processes on one machine that swap codes through stdin and `--code`, and fails unless both report a two-way path. `tests/group_e2e.sh` runs three group members, with a local `nat_check serve` and without one, and checks that every pair connected and was measured. `tests/group_chat_e2e.py` drives two members on pseudo-terminals: messages both ways, a terminal escape that has to be stripped, `/who`, `/status` (and that it does not show up on the other member), `/quit`, Ctrl-C, and `--hide-ip` leaving no address in the output.
 
 ### CI and releases
 
-- `ci.yml`: a normal Ubuntu build with the unit tests and a `--version` / `--help` smoke test; the unit tests again under ASan and UBSan; the Alpine static build, checked with `file` for `statically linked`; and a live job that runs a real detection and the peer end-to-end test. The live job depends on public STUN servers, so it never blocks a merge.
+- `ci.yml`: a normal Ubuntu build with the unit tests and a `--version` / `--help` smoke test; the unit tests again under ASan and UBSan; the Alpine static build, checked with `file` for `statically linked`; and a live job that runs a real detection and the peer and group end-to-end tests. The live job depends on public STUN servers, so it never blocks a merge.
 - `release.yml` runs on `v*` tags: it builds the static binary with the version from the tag, strips it, checks that it is static, and publishes it as `nat_check-linux-x86_64` on a GitHub Release.
 
 ## Usage
@@ -829,8 +1063,13 @@ nat_check -s stun.example.com:3479     # try this server first (repeatable)
 nat_check --json | jq -r .natType      # machine-readable result
 nat_check peer                         # test a direct path to another network
 nat_check peer --code NC1-…            # same, with the peer's code given up front
+nat_check serve                        # introduction server for groups (UDP 3480)
+nat_check group -S server.example.com  # open a group room on that server
+nat_check group -S server.example.com --join K7Q-4M2   # join it
+nat_check group                        # host a room yourself, no server
 nat_check --help                       # options and both server lists
 nat_check peer --help                  # peer options
+nat_check group --help                 # group options
 ```
 
 | Option | Meaning |
@@ -842,13 +1081,19 @@ nat_check peer --help                  # peer options
 | `-v`, `--verbose` | Log every request and reply |
 | `--json` | JSON on stdout; the log and prompts go to stderr |
 | `--no-color` | No colours (also off when the output is not a terminal, or `NO_COLOR` is set) |
+| `--hide-ip` | Mask every IPv4 / IPv6 address in the output (for demos) |
 | `-c`, `--code <code>` | Peer: the other side's code, skips the prompt |
-| `-l`, `--local-port <port>` | Peer: fixed local UDP port |
-| `--no-detect` | Peer: skip NAT type detection |
+| `-l`, `--local-port <port>` | Peer and group: fixed local UDP port |
+| `--no-detect` | Peer and group: skip NAT type detection |
 | `--pings <n>`, `--interval <ms>` | Peer: measurement length |
-| `--punch-time <s>` | Peer: how long to keep hole punching |
-| `--spray <n>` | Peer: extra ports around a Symmetric peer's predicted port |
-| `--no-lan` | Peer: never use the LAN address |
+| `--punch-time <s>` | Peer and group: how long to punch fast |
+| `--spray <n>` | Peer and group: extra ports around a Symmetric peer's predicted port |
+| `--no-lan` | Peer and group: never use the LAN address |
+| `-S`, `--server-addr <host[:port]>` | Group: the introduction server (default port 3480) |
+| `-j`, `--join <code>` | Group: join with a room code or an NC1- group code |
+| `-n`, `--name <name>` | Group: the name others see (default: host name) |
+| `--duration <s>` | Group: leave after this long, for scripts |
+| `-l <port>` | Serve: the UDP port to listen on (default 3480) |
 
 No root needed: the tool only sends UDP from an unprivileged port.
 
@@ -898,20 +1143,26 @@ In peer mode `-v` also prints the punch targets, the keepalives, the first packe
 
 ```plain
 src/
-  main.cpp            argument parsing, detect / peer
+  main.cpp            argument parsing, detect / peer / group / serve
   nat_detector.*      the detection phases, safety rules and server pools
   stun_client.*       many STUN transactions at once on one socket
   stun.*              STUN message builder and parser (IPv4 and IPv6)
   peer.*              peer test: code exchange, punching, measuring, report
   peer_proto.*        peer code, messages, statistics, prediction, targets
+  group.*             group chat: room, links, live measurement, chat, /status
+  group_proto.*       group messages, room codes, text cleaning, pair results
+  group_room.*        the coordinator's room (used by the server and a host)
+  serve.*             `nat_check serve`, the introduction server
+  line_editor.*       the chat's input line (raw terminal, UTF-8, history)
+  bytes.hpp           big-endian readers and writers
   udp_socket.*        RAII UDP socket (IPv4 / IPv6), parallel DNS lookups
   address.*           IP:port type, host:port parsing
   output.*            banner, result and usage text, detection JSON
   json.*              small JSON writer
-  term.*              colour on / off
+  term.*              colour on / off, --hide-ip
   crc32.*             CRC-32 for FINGERPRINT and the peer code check
   colors.hpp          ANSI colour macros
-tests/                unit tests (CTest) and peer_e2e.sh
+tests/                unit tests (CTest), peer_e2e.sh, group_e2e.sh, group_chat_e2e.py
 docs/HOW-IT-WORKS.md  this document
 CMakeLists.txt
 .github/workflows/    ci.yml, release.yml

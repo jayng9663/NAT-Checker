@@ -12,6 +12,9 @@ It can also test a **direct connection between two networks**: run
 `nat_check peer` on both sides, swap the short codes it prints, and it
 hole-punches between them and measures RTT, jitter and loss in each direction.
 
+For up to **eight networks**, `nat_check group` opens a small chat room that
+is also a live test of every direct path between the members.
+
 ---
 
 ## Install
@@ -72,6 +75,8 @@ nat_check -6                       # detect over IPv6
 nat_check --server stun.example.com:3478   # try your own server first (repeatable)
 nat_check --json | jq -r .natType  # machine-readable result
 nat_check peer                     # test a direct path to another network (below)
+nat_check group                    # chat room + live test for up to 8 networks (below)
+nat_check serve                    # introduction server for groups
 nat_check --help                   # all options and the built-in server lists
 ```
 
@@ -84,8 +89,9 @@ nat_check --help                   # all options and the built-in server lists
 | `-v, --verbose` | Trace every request / reply |
 | `--json` | JSON on stdout; verbose trace and prompts go to stderr |
 | `--no-color` | No ANSI colors (also automatic when not a terminal or `NO_COLOR` is set) |
+| `--hide-ip` | Mask every IPv4 / IPv6 address in the output (screenshots, demos) |
 
-Exit status: `0` success, `1` error, `2` bad usage, `3` (`peer` only) no two-way path.
+Exit status: `0` success, `1` error, `2` bad usage, `3` (`peer`, `group`) no two-way path.
 
 ---
 
@@ -171,24 +177,80 @@ Notes:
 
 ---
 
+## Group chat (up to 8 networks)
+
+`nat_check group` is a plain-text chat room that tests every pair of members
+at once and keeps measuring while you chat. The chat opens as soon as you are
+in; anyone can join or leave at any time.
+
+With an **introduction server** (`nat_check serve` on any machine with a
+public IP and UDP port 3480 open), the code is a short room code and nobody
+pastes anything back:
+
+```bash
+server$ nat_check serve
+A$      nat_check group -S server.example.com              # Room code : K7Q-4M2
+B$      nat_check group -S server.example.com --join K7Q-4M2
+```
+
+Without a server, the first member hosts and prints an `NC1-` group code
+(`nat_check group`, then `nat_check group --join NC1-…`). If the host's NAT
+is strict, it pastes a joiner's code into the chat to let them in.
+
+```text
+  ── room K7Q-4M2 · you are home-pc · /help for commands ──
+  12:21 → lab-vm joined (Port Restricted NAT) · 2 in the room
+  12:21 → cloud-vm joined (Port Restricted NAT) · 3 in the room
+  12:21 ✓ direct link to cloud-vm (public)
+  12:21 lab-vm: ls
+> typing here stays put_
+```
+
+- Every member hole-punches to every other as they join and keeps one ping a
+  second running on each direct link.
+- **`/status`** shows every pair's path, RTT, jitter and one-way loss over the
+  last minute, merged from everyone's results. Only you see it.
+- `/who` lists members and how you reach them; `/quit` or Ctrl-C leaves.
+- Chat goes directly between members; to a member without a direct path it
+  goes through the server (or host). It is **plain text, not encrypted**.
+- The line you type stays at the bottom; arrow keys, history and UTF-8 work.
+
+| Group option | Meaning |
+|--------------|---------|
+| `-S, --server-addr <host[:port]>` | Introduction server (default port 3480) |
+| `-j, --join <code>` | Join with a room code or an NC1- group code |
+| `-n, --name <name>` | Name the others see (default: host name) |
+| `--duration <s>` | Leave after this long; with `--json`, print the last status (scripts) |
+
+`nat_check serve` takes `-l <port>`. `tests/group_e2e.sh` and
+`tests/group_chat_e2e.py` run group members against a local server.
+
+---
+
 ## Project layout
 
 ```
 src/
-  main.cpp           CLI parsing, `detect` / `peer` dispatch
+  main.cpp           CLI parsing, `detect` / `peer` / `group` / `serve` dispatch
   nat_detector.*     RFC 3489 / 5780 detection algorithm (3 phases)
   stun_client.*      concurrent STUN transactions (retransmit, txID matching)
   stun.*             STUN message builder / parser (IPv4 + IPv6)
   peer.*             `nat_check peer`: code exchange, hole punching, measurement
   peer_proto.*       peer code + wire format, prediction, punch targets (pure)
+  group.*            `nat_check group`: room, links, live measurement, chat, /status
+  group_proto.*      group messages, room codes, text cleaning, pair results (pure)
+  group_room.*       the coordinator's room logic (server and host)
+  serve.*            `nat_check serve`: introduction server
+  line_editor.*      chat input line (raw terminal, UTF-8, history)
+  bytes.hpp          big-endian read / write helpers
   udp_socket.*       RAII UDP socket (IPv4/IPv6), parallel DNS
   address.*          IP:port type, host:port parsing
   output.*           banner / result / usage rendering, JSON result
   json.*             minimal JSON writer
-  term.*             color on/off (strips ANSI codes when disabled)
+  term.*             color on/off (strips ANSI codes when disabled), --hide-ip
   crc32.*            IEEE 802.3 CRC32 (RFC 5389 FINGERPRINT)
   colors.hpp         ANSI color macros
-tests/               offline unit tests (CTest) + peer end-to-end script
+tests/               offline unit tests (CTest) + peer / group end-to-end scripts
 docs/HOW-IT-WORKS.md full technical explanation
 CMakeLists.txt       build configuration
 .github/workflows/   CI (build, unit tests, ASan/UBSan, static, live network) and releases

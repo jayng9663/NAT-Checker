@@ -73,7 +73,7 @@ int b32val(char c) {
 
 const char* rejectText(RejectReason r) {
 	switch (r) {
-		case RejectReason::NoRoom:  return "no such room — check the room code (rooms expire after 10 minutes idle)";
+		case RejectReason::NoRoom:  return "no such room — check the room code (a room closes when everyone has left)";
 		case RejectReason::Full:    return "the group is full (at most 8 members)";
 		case RejectReason::Started: return "the group test has already started";
 		case RejectReason::Family:  return "the group uses the other IP version (-4 / -6)";
