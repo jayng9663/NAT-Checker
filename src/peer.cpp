@@ -175,7 +175,10 @@ int Session::handle(const uint8_t* buf, ssize_t n, const StunAddress& from) {
 
 	switch (m.type) {
 		case MsgType::Probe:
-			send(MsgType::Probe, from, ++probeSeq_);
+			// Answer only a peer that hasn't heard us yet: our reply carries
+			// the heard flag, so it stops there. Answering every probe would
+			// bounce probes back and forth as fast as the link allows.
+			if (!(m.flags & kMsgFlagHeard)) send(MsgType::Probe, from, ++probeSeq_);
 			break;
 		case MsgType::Ping:
 			if (pingSeen_.insert(m.seq).second) ++rep_.mine.pingsReceived;
@@ -238,7 +241,7 @@ void Session::waitForPeer(const StunAddress& keepalive) {
 		}
 		if (r <= 0) continue;
 
-		if (fds[0].revents & POLLIN) {
+		if (fds[0].revents & (POLLIN | POLLERR)) { // reading also clears ICMP errors
 			StunAddress from;
 			ssize_t n = sock_.recvFrom(buf, sizeof(buf), 0, from);
 			if (handle(buf, n, from) && rep_.havePeer) {
