@@ -59,8 +59,20 @@ target_link_libraries(nat_check PRIVATE natcheck_core)
 
 if(NATCHECK_STATIC)
 	# Fully static binary so releases run on any Linux distro regardless of
-	# its glibc/libstdc++ version.
+	# its glibc/libstdc++ version. Build it against musl (see README): a static
+	# glibc binary still loads the host's NSS plugins for DNS and can crash.
 	target_link_options(nat_check PRIVATE -static -static-libgcc -static-libstdc++)
+	include(CheckCXXSourceCompiles)
+	check_cxx_source_compiles("#include <features.h>
+		#ifndef __GLIBC__
+		#error not glibc
+		#endif
+		int main() { return 0; }" NATCHECK_IS_GLIBC)
+	if(NATCHECK_IS_GLIBC)
+		message(WARNING "NATCHECK_STATIC with glibc: DNS lookups in a static glibc "
+			"binary load the host's NSS modules and may crash. Build static "
+			"releases with musl (e.g. in Alpine) as the release workflow does.")
+	endif()
 endif()
 
 # --- Tests -----------------------------------------------------------------
