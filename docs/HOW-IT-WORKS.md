@@ -807,7 +807,7 @@ Wide characters (Chinese, emoji) take two columns and long lines scroll sideways
 
 - **Members** are lettered in the order they joined; `(you)` marks your own line.
 - **Round trip**: each row is that member's pings to the column's member, averaged over the last minute. `1-way` means packets got through in one direction only, `✗` not at all.
-- **Pairs**: the path, RTT, jitter, and the loss of **each direction** on its own. When a pair has no path, `chat via` says what carries their chat: the member both reach with the lowest total RTT, or the server (or host) when no member reaches both.
+- **Pairs**: the path, RTT, jitter, and the loss of **each direction** on its own. A pair whose punch time has not run out yet shows `connecting...` (and `...` in the table) instead of `no path`, and the summary counts them. When a pair has no path, `chat via` says what carries their chat: the member both reach with the lowest total RTT, or the server (or host) when no member reaches both.
 - **Footers**: if some member's results have not arrived yet, or are more than 20 s old, a line under the summary says so, since those pairs then show only one side's view.
 
 The A ↔ B pair above is a real case: two machines behind the same home router, which does not hairpin, with different routes to each other's LAN (see [Several interfaces, VPN links, host firewalls](#several-interfaces-vpn-links-host-firewalls)). Their chat still works: cloud-vm reaches both of them, so it carries their lines, and if it left, the server would take over.
@@ -858,7 +858,7 @@ Every 5 s each member sends its view of all its links (who it hears, who confirm
 1. **Another member** that reaches both sides directly. When several do, the one with the lowest total round trip over its two links is picked, from the same shared results `/status` shows, so the choice follows the network as it changes.
 2. **The coordinator** (server or host), when no member reaches both, and also from the third resend of a line on, in case the chosen member just went away.
 
-A relay passes on only whole chat messages (a line, its acknowledgement, a goodbye) from the member that sent the Relay, to a member it reaches directly, and never a second time, so a message cannot loop. Each member acknowledges each line, by the same route in reverse; unacknowledged lines are resent every 600 ms, up to 6 times. Duplicates are shown once. Test traffic is never relayed.
+A relay passes on only whole chat messages (a line, its acknowledgement, a goodbye) from the member that sent the Relay, to a member it reaches directly, and never a second time, so a message cannot loop. Only members whose build relays are picked: they set a flag on the results they share, which older builds do not. Each member acknowledges each line by the same hop it arrived through (directly, through the relaying member, or through the coordinator), so an ack never depends on a member the sender did not choose; unacknowledged lines are resent every 600 ms, up to 6 times. Duplicates are shown once. Test traffic is never relayed.
 
 How one chat line finds its way to one member:
 
@@ -924,7 +924,7 @@ Group messages share the peer header (`NCPT`, version 1, type, flags, from token
 | 6 **Welcome** | coordinator → member | none; `from` is the coordinator's token, the room id is the room |
 | 7 **Members** | coordinator → all, every 3 s and on any change | every member's name and peer-code fields, at most 8 |
 | 8 **Start** | — | not used any more; rooms are always open |
-| 9 **Report** | member → coordinator → everyone else, and member → member directly, every 5 s | per link: peer token, heard / confirmed / measured flags, path, connect time, the peer test's 7 counters, and Pings expected |
+| 9 **Report** | member → coordinator → everyone else, and member → member directly, every 5 s | per link: peer token, heard / confirmed / measured flags, path, connect time, the peer test's 7 counters, and Pings expected; flag `0x04` says the sender relays for others |
 | 10 **Reject** | coordinator → member | no such room, room full, other IP version, server busy |
 | 11 **Chat** | member → member | message id (4), length (2), UTF-8 text, at most 400 bytes |
 | 12 **ChatAck** | member → member | message id |
@@ -1013,7 +1013,7 @@ A group run with `--json` (with `--duration` for a script) prints the status at 
 }
 ```
 
-`role` is `host` for whoever opened the room and `member` otherwise; `coordinator` is `server` or `host`. With `--no-detect`, `natType` is `unknown`; with it, a `detection` object like the one above is added. In `pairs`, `rttAbMs` is A's pings to B, `lossAbPct` the loss from A to B, and a value that is not known yet is `null`. `relayVia` names the member that carries a pair's chat when they cannot reach each other (`null` when that is the server or host), `missingReport` is true when one side's results never arrived, `complete` says whether every member's results were in, and `allConnected` whether every pair had a direct path.
+`role` is `host` for whoever opened the room and `member` otherwise; `coordinator` is `server` or `host`. With `--no-detect`, `natType` is `unknown`; with it, a `detection` object like the one above is added. In `pairs`, `rttAbMs` is A's pings to B, `lossAbPct` the loss from A to B, and a value that is not known yet is `null`. `relayVia` names the member that carries a pair's chat when they cannot reach each other (`null` when that is the server or host), `missingReport` is true when one side's results never arrived, `connecting` is true while a pair is still within its punch time, `complete` says whether every member's results were in, and `allConnected` whether every pair had a direct path.
 
 ---
 
@@ -1168,7 +1168,7 @@ docker run --rm -v "$PWD:/src" -w /src alpine:3.20 sh -c '
 - group messages (round trips, truncation, garbage), names and chat text sanitising, room codes, combining reports into pairs, and the room logic: joining, leaving, limits, relaying
 - the chat line editor (keys, UTF-8 split across reads, history, sideways scrolling) and the `--hide-ip` filter
 
-`tests/peer_e2e.sh build/nat_check` starts two peer processes on one machine that swap codes through stdin and `--code`, and fails unless both report a two-way path. `tests/group_e2e.sh` runs three group members, with a local `nat_check serve` and without one, and checks that every pair connected and was measured. `tests/group_chat_e2e.py` drives two members on pseudo-terminals: messages both ways, a terminal escape that has to be stripped, `/who`, `/status` (and that it does not show up on the other member), `/quit`, Ctrl-C, and `--hide-ip` leaving no address in the output. `tests/group_relay_e2e.py` breaks one pair of three on purpose (the test-only `NATCHECK_TEST_DROP` variable), stops the server, and checks that the pair still chats both ways through the third member.
+`tests/peer_e2e.sh build/nat_check` starts two peer processes on one machine that swap codes through stdin and `--code`, and fails unless both report a two-way path. `tests/group_e2e.sh` runs three group members, with a local `nat_check serve` and without one, and checks that every pair connected and was measured. `tests/group_chat_e2e.py` drives two members on pseudo-terminals: messages both ways, a terminal escape that has to be stripped, `/who`, `/status` (and that it does not show up on the other member), `/quit`, Ctrl-C, and `--hide-ip` leaving no address in the output. `tests/group_relay_e2e.py` breaks one pair of three on purpose (the test-only `NATCHECK_TEST_DROP` variable), stops the server, and checks that the pair still chats both ways through the third member. Given an older build as a second argument, it plays the third member with that build instead, and the pair has to chat through the server, acknowledgements included.
 
 ### CI and releases
 
