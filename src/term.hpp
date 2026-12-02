@@ -20,3 +20,9 @@ void hideIps();
 
 // The masking itself, on one piece of text.
 std::string maskIps(const std::string& text);
+
+// For text written straight to a terminal file descriptor (the chat screen,
+// which needs cursor movement that the stream filters would strip): drops
+// only the color codes when color is off for that stream, and masks
+// addresses after hideIps().
+std::string forTerminal(const std::string& text, int fd);

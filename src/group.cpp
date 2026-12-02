@@ -3,13 +3,16 @@
 #include "colors.hpp"
 #include "group_room.hpp"
 #include "json.hpp"
+#include "line_editor.hpp"
 #include "output.hpp"
+#include "term.hpp"
 #include "udp_socket.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <csignal>
 #include <ctime>
+#include <deque>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -22,6 +25,20 @@
 
 namespace {
 
+// ── timing ──────────────────────────────────────────────────────────────────
+constexpr uint64_t kPunchFastMs  = 200;   // probe interval while punching
+constexpr uint64_t kPunchSlowMs  = 3000;  // ... after --punch-time ran out
+constexpr uint64_t kPingMs       = 1000;  // live ping on every direct link
+constexpr size_t   kWindow       = 60;    // pings the live numbers cover
+constexpr uint64_t kHelloMs      = 5000;  // keepalive to the coordinator
+constexpr uint64_t kReportMs     = 5000;  // share results
+constexpr uint64_t kRoomTickMs   = 3000;  // host: member list / drop quiet members
+constexpr uint64_t kLinkDownMs   = 15000; // no packet from a member this long: link lost
+constexpr uint64_t kCoordLostMs  = 30000; // no member list this long: coordinator lost
+constexpr uint64_t kChatRetryMs  = 600;
+constexpr int      kChatTries    = 6;
+constexpr uint64_t kStaleMs      = 20000; // older results are marked in /status
+
 uint64_t msNow() { return nowUs() / 1000; }
 
 std::string label(size_t i) { return std::string(1, static_cast<char>('A' + i)); }
@@ -32,29 +49,19 @@ std::string fmtMs(int64_t us) {
 	return os.str();
 }
 
+std::string hhmm() {
+	char buf[8] = "--:--";
+	std::time_t t = std::time(nullptr);
+	if (std::tm* tm = std::localtime(&t)) std::strftime(buf, sizeof(buf), "%H:%M", tm);
+	return buf;
+}
+
 std::string defaultName() {
 	char buf[256] = {};
 	if (gethostname(buf, sizeof(buf) - 1) != 0) return "member";
 	std::string h(buf);
-	h = h.substr(0, h.find('.'));
-	h = sanitizeName(h);
+	h = sanitizeName(h.substr(0, h.find('.')));
 	return h.empty() ? "member" : h;
-}
-
-// Pads to `w` columns (left- or right-aligned), counting UTF-8 characters,
-// not bytes.
-size_t columns(const std::string& s) {
-	size_t cols = 0;
-	for (unsigned char c : s) cols += (c & 0xC0) != 0x80;
-	return cols;
-}
-std::string pad(const std::string& s, size_t w) {
-	size_t c = columns(s);
-	return c >= w ? s : s + std::string(w - c, ' ');
-}
-std::string rpad(const std::string& s, size_t w) {
-	size_t c = columns(s);
-	return c >= w ? s : std::string(w - c, ' ') + s;
 }
 
 std::string natLabel(const PeerInfo& p) {
@@ -68,90 +75,181 @@ bool looksLikePeerCode(const std::string& s) {
 	return up.find("NC1-") != std::string::npos;
 }
 
-// One direct link to another member.
+// Pads to `w` columns (left- or right-aligned), counting terminal columns.
+std::string pad(const std::string& s, size_t w) {
+	size_t c = textWidth(s);
+	return c >= w ? s : s + std::string(w - c, ' ');
+}
+std::string rpad(const std::string& s, size_t w) {
+	size_t c = textWidth(s);
+	return c >= w ? s : std::string(w - c, ' ') + s;
+}
+
+std::string joinList(const std::vector<std::string>& v) {
+	std::string s;
+	for (size_t i = 0; i < v.size(); ++i) s += (i ? ", " : "") + v[i];
+	return s;
+}
+
+volatile std::sig_atomic_t gStop = 0;
+void onSignal(int) { gStop = 1; }
+
+// ── screen ──────────────────────────────────────────────────────────────────
+// Interactive: the input line stays at the bottom and everything else is
+// printed above it. Otherwise (stdin or the output not a terminal): plain lines.
+class Screen {
+public:
+	Screen(std::ostream& ui, int fd, bool interactive)
+		: ui_(ui), fd_(fd), interactive_(interactive) {}
+
+	bool interactive() const { return interactive_; }
+	LineEditor& editor() { return ed_; }
+
+	void line(const std::string& s) {
+		if (!interactive_) {
+			ui_ << s << "\n" << std::flush;
+			return;
+		}
+		write("\r\033[2K" + s + "\r\n" + ed_.render(terminalColumns(fd_)));
+	}
+	void lines(const std::string& block) {
+		std::istringstream in(block);
+		std::string l;
+		while (std::getline(in, l)) line(l);
+	}
+	void redraw() {
+		if (interactive_) write(ed_.render(terminalColumns(fd_)));
+	}
+	void clearInput() {
+		if (interactive_) write("\r\033[2K");
+	}
+
+private:
+	void write(const std::string& s) {
+		ui_.flush();
+		std::string t = forTerminal(s, fd_);
+		for (size_t off = 0; off < t.size();) {
+			ssize_t n = ::write(fd_, t.data() + off, t.size() - off);
+			if (n <= 0) break;
+			off += static_cast<size_t>(n);
+		}
+	}
+
+	std::ostream& ui_;
+	int           fd_;
+	bool          interactive_;
+	LineEditor    ed_;
+};
+
+// ── one direct link to another member ───────────────────────────────────────
 struct Link {
 	GroupMember              peer;
 	std::vector<PunchTarget> targets;
-	bool        inMembers = false;  // listed by the coordinator
-	uint64_t    lastHeardMs = 0;    // any valid packet from it
-	bool        gone      = false;  // left the chat (Bye, or silent too long)
-	bool        pasted    = false;  // the host pasted this member's code
+	bool        inMembers = false;   // listed by the coordinator
+	bool        pasted    = false;   // the host pasted this member's code
 	uint64_t    createdMs = 0;
 	uint64_t    nextProbeMs = 0;
 	uint32_t    probeSeq  = 0;
 
-	bool        inbound  = false;
-	bool        outbound = false;
-	bool        announced = false;
-	StunAddress addr;
+	bool        inbound  = false;    // its packets reach us
+	bool        outbound = false;    // it confirmed ours reach it
+	StunAddress addr;                // where its packets come from
 	PathKind    path = PathKind::None;
 	int         connectMs = -1;
+	bool        announced = false;
+	bool        failNoticed = false;
+	bool        down = false;        // was connected, then went silent
+	uint64_t    lastHeardMs = 0;
 
-	bool        measured = false;
-	bool        doneMeasuring = false;
-	bool        gotResult = false;
-	PeerStats   stats;
-	std::set<uint32_t>    pongSeen, pingSeen;
-	std::vector<uint32_t> rtts;
+	// Live measurement over the last kWindow pings each way.
+	uint32_t             pingSeq = 0;
+	uint64_t             nextPingMs = 0;
+	std::deque<uint32_t> rtts;
+	std::set<uint32_t>   pongSeen;
+	std::set<uint32_t>   inSeen;     // its ping sequence numbers that arrived
+	uint32_t             inMax = 0;
 
 	bool both() const { return inbound && outbound; }
+	bool up() const { return both() && !down; }
+
+	void notePing(uint32_t seq) {
+		inMax = inSeen.empty() ? seq : std::max(inMax, seq);
+		inSeen.insert(seq);
+		while (!inSeen.empty() && *inSeen.begin() + kWindow <= inMax) inSeen.erase(inSeen.begin());
+	}
+	uint32_t pingsExpected() const {
+		return inSeen.empty() ? 0 : static_cast<uint32_t>(std::min<uint64_t>(inMax + 1ull, kWindow));
+	}
+	int64_t rttAvgUs() const {
+		if (rtts.empty()) return -1;
+		uint64_t sum = 0;
+		for (uint32_t r : rtts) sum += r;
+		return static_cast<int64_t>(sum / rtts.size());
+	}
 };
 
 class Group {
 public:
-	Group(const GroupOptions& opt, UdpSocket& sock, GroupReport& rep, const GroupMember& me)
-		: opt_(opt), popt_(opt.peer), ui_(*opt.peer.ui), sock_(sock), rep_(rep), me_(me) {}
+	Group(const GroupOptions& opt, UdpSocket& sock, GroupReport& rep, const GroupMember& me,
+	      Screen& screen)
+		: opt_(opt), popt_(opt.peer), sock_(sock), rep_(rep), me_(me), scr_(screen) {
+		log_ = scr_.interactive() ? (popt_.log ? &logBuf_ : nullptr) : popt_.log;
+	}
 
-	void hostLocally();                      // server-less host: coordinate here
-	void useServer(const StunAddress& srv, uint32_t room); // room 0 = create one
-	void joinHost(const PeerInfo& host);     // server-less joiner
+	void hostLocally();                                    // server-less host
+	void useServer(const StunAddress& srv, uint32_t room); // room 0 = open one
+	void joinHost(const PeerInfo& host);                   // server-less joiner
 
 	void run();
-	void chat();
+	GroupReport status();
 
 private:
-	// ── coordination
+	// coordination
 	void sendToCoord(GroupMsg m);
 	void route(const std::vector<Outgoing>& out);
+	void dispatchLocal(const GroupMsg& g);
 	void onCoordMsg(const GroupMsg& m, const StunAddress& from);
-	void applyMembers(const std::vector<GroupMember>& list, bool started);
+	void applyMembers(const std::vector<GroupMember>& list);
 	void sendHello();
 	void sendReport();
+	MemberReport myReport() const;
+	bool coordReachable() const;
 
-	// ── links
+	// links
 	Link* link(uint32_t token);
 	Link& addLink(const GroupMember& m);
 	void sendPair(Link& l, MsgType type, const StunAddress& to, uint32_t seq = 0, uint64_t t = 0);
-	void sendResult(Link& l);
 	void onPairMsg(const PeerMsg& m, const StunAddress& from);
-	void punchRound(uint64_t now, bool keepalive);
+	void tickLinks(uint64_t now);
 
-	// ── I/O
-	void onDatagram(const uint8_t* buf, ssize_t n, const StunAddress& from);
-	void pump(int waitMs, bool readStdin);
-	void onStdinLine(const std::string& line);
-
-	// ── chat
+	// chat
 	void onChatMsg(const GroupMsg& m, const StunAddress& from);
-	void sendChat(Link& l, GroupType type, uint32_t id = 0, const std::string& text = "");
-	void onChatLine(const std::string& line);
-	void printChat(const std::string& who, const std::string& text, const char* color);
-	std::string chatLabel(uint32_t token) const;
+	void sendMember(uint32_t token, GroupMsg m, bool direct);
+	void onInput(const std::string& line);
+	void command(const std::string& cmd);
+	void tickChat(uint64_t now);
+	std::string nameOf(uint32_t token) const;
 
-	// ── phases
-	void waitForStart();
-	void punchAll();
-	void measureAll();
-	void shareResults();
+	// output
+	void note(const char* color, const char* icon, const std::string& text);
+	void say(const std::string& who, const char* color, const std::string& text);
+	void header();
+
+	// I/O
+	void onDatagram(const uint8_t* buf, ssize_t n, const StunAddress& from);
+	void pump(int waitMs);
+	void drainLog();
 
 	const GroupOptions& opt_;
 	const PeerOptions&  popt_;
-	std::ostream&       ui_;
 	UdpSocket&          sock_;
 	GroupReport&        rep_;
 	GroupMember         me_;
+	Screen&             scr_;
+	std::ostream*       log_ = nullptr;
+	std::ostringstream  logBuf_;
 
-	std::unique_ptr<Room>    room_;      // server-less host only
+	std::unique_ptr<Room>    room_;       // server-less host only
 	std::vector<StunAddress> coordCands_;
 	StunAddress              coordAddr_;
 	uint32_t                 coordToken_ = 0;
@@ -159,29 +257,54 @@ private:
 	bool                     creating_   = false;
 	bool                     joined_     = false;
 	uint64_t                 lastCoordMs_ = 0;
+	bool                     coordLost_  = false;
 
-	std::vector<GroupMember> members_;
-	std::map<uint32_t, Link> links_;
-	bool                     started_ = false;
-	bool                     startRequested_ = false;
-	uint64_t                 startMs_ = 0;
-
-	bool        stdinOpen_ = true;
-	std::string stdinBuf_;
+	std::vector<GroupMember>     members_;
+	std::map<uint32_t, Link>     links_;
+	std::map<uint32_t, uint64_t> reportAt_;
+	bool                         waitingShown_ = false;
 
 	struct Pending {
 		uint32_t           id = 0;
 		std::string        text;
-		std::set<uint32_t> waiting; // tokens that have not acked yet
+		std::set<uint32_t> waiting; // members that have not acked yet
 		int                tries = 0;
 		uint64_t           nextMs = 0;
 	};
-	bool                   chatting_ = false;
-	bool                   chatQuit_ = false;
-	uint32_t               chatId_   = 0;
-	std::vector<Pending>   pending_;
+	uint32_t                 chatId_ = 0;
+	std::vector<Pending>     pending_;
 	std::set<std::pair<uint32_t, uint32_t>> seenChat_; // (from, id)
+
+	bool        quit_ = false;
+	bool        stdinOpen_ = true;
+	std::string stdinBuf_;
 };
+
+// ── output ──────────────────────────────────────────────────────────────────
+
+void Group::note(const char* color, const char* icon, const std::string& text) {
+	scr_.line("  " CLR_BLUE + hhmm() + CLR_RESET " " + color + icon + " " + text + CLR_RESET);
+}
+
+void Group::say(const std::string& who, const char* color, const std::string& text) {
+	scr_.line("  " CLR_BLUE + hhmm() + CLR_RESET " " + color + CLR_BOLD + who + CLR_RESET ": " + text);
+}
+
+void Group::header() {
+	std::string where = rep_.viaServer ? "room " + rep_.inviteCode
+		: room_ ? "your group" : "group";
+	scr_.line("");
+	scr_.line(CLR_BOLD "  ── " + where + " · you are " + me_.name +
+		" · /help for commands ──" CLR_RESET);
+}
+
+std::string Group::nameOf(uint32_t token) const {
+	if (token == me_.info.token) return me_.name;
+	for (const auto& m : members_)
+		if (m.info.token == token) return m.name;
+	auto it = links_.find(token);
+	return it != links_.end() ? it->second.peer.name : "?";
+}
 
 // ── setup ───────────────────────────────────────────────────────────────────
 
@@ -189,7 +312,7 @@ void Group::hostLocally() {
 	roomId_ = coordToken_ = me_.info.token;
 	room_ = std::make_unique<Room>(roomId_, coordToken_, me_.info.token, me_.info.family);
 	room_->addLocal(me_, msNow());
-	joined_ = true;
+	joined_  = true;
 	members_ = room_->members();
 }
 
@@ -226,11 +349,22 @@ void Group::route(const std::vector<Outgoing>& out) {
 	for (const auto& o : out) {
 		if (o.toToken == me_.info.token) {
 			GroupMsg g;
-			if (decodeGroupMsg(o.data.data(), o.data.size(), g)) onCoordMsg(g, StunAddress());
+			if (decodeGroupMsg(o.data.data(), o.data.size(), g)) dispatchLocal(g);
 		} else if (o.to.valid) {
 			sock_.sendTo(o.data, o.to);
 		}
 	}
+}
+
+void Group::dispatchLocal(const GroupMsg& g) {
+	if (g.type == GroupType::Chat || g.type == GroupType::ChatAck || g.type == GroupType::Bye)
+		onChatMsg(g, StunAddress());
+	else
+		onCoordMsg(g, StunAddress());
+}
+
+bool Group::coordReachable() const {
+	return room_ || (joined_ && !coordLost_);
 }
 
 void Group::sendHello() {
@@ -255,43 +389,44 @@ void Group::onCoordMsg(const GroupMsg& m, const StunAddress& from) {
 		throw std::runtime_error(std::string("could not join: ") + rejectText(m.reason));
 
 	lastCoordMs_ = msNow();
+	if (coordLost_) {
+		coordLost_ = false;
+		note(CLR_GREEN, "✓", std::string("back in contact with the ") + (rep_.viaServer ? "server" : "host"));
+	}
 	switch (m.type) {
 		case GroupType::Welcome:
 			if (!joined_) {
-				joined_      = true;
-				coordToken_  = m.from;
-				roomId_      = m.room;
+				joined_     = true;
+				coordToken_ = m.from;
+				roomId_     = m.room;
 				if (!local) coordAddr_ = from;
 				if (creating_) {
 					rep_.inviteCode = encodeRoomCode(roomId_);
-					ui_ << "\n" CLR_BOLD "  Room code  : " CLR_RESET CLR_GREEN CLR_BOLD
-						<< rep_.inviteCode << CLR_RESET "\n"
-						<< "  Others join with: nat_check group --server-addr "
-						<< opt_.serverAddr << " --join " << rep_.inviteCode << "\n";
-				} else {
-					ui_ << CLR_GREEN "  ✓ Joined the group" CLR_RESET "\n";
+					scr_.line("  Room code  : " CLR_GREEN CLR_BOLD + rep_.inviteCode + CLR_RESET);
+					scr_.line("  Others join with: nat_check group -S " + opt_.serverAddr +
+						" --join " + rep_.inviteCode);
 				}
-				if (rep_.host)
-					ui_ << "\n" CLR_BOLD "  Press Enter to start" CLR_RESET
-						" once everyone has joined.\n" << std::flush;
-				else
-					ui_ << "  Waiting for the host to start...\n" << std::flush;
+				header();
 			}
 			break;
 		case GroupType::Members:
-			applyMembers(m.members, m.started);
+			if (joined_) applyMembers(m.members);
 			break;
 		case GroupType::Report:
-			if (m.report.member) rep_.reports[m.report.member] = m.report;
+			for (const auto& gm : members_)
+				if (gm.info.token == m.report.member && m.report.member != me_.info.token) {
+					rep_.reports[m.report.member] = m.report;
+					reportAt_[m.report.member]    = msNow();
+				}
 			break;
 		default:
 			break;
 	}
 }
 
-void Group::applyMembers(const std::vector<GroupMember>& list, bool started) {
-	if (started_) return; // the list is frozen once the test runs
+void Group::applyMembers(const std::vector<GroupMember>& list) {
 	std::set<uint32_t> now;
+	std::vector<std::string> joinedNow, leftNow;
 	for (const auto& gm : list) {
 		now.insert(gm.info.token);
 		if (gm.info.token == me_.info.token) continue;
@@ -300,29 +435,79 @@ void Group::applyMembers(const std::vector<GroupMember>& list, bool started) {
 			Link& nl = l ? *l : addLink(gm);
 			nl.peer      = gm;
 			nl.inMembers = true;
-			ui_ << "  + " << std::left << std::setw(16) << gm.name << std::right << " "
-				<< gm.info.publicAddr.str() << "  " << natLabel(gm.info)
-				<< "  [" << list.size() << "/" << kMaxGroup << "]\n" << std::flush;
+			joinedNow.push_back(gm.name + " joined (" + natLabel(gm.info) + ")");
 		}
 	}
 	for (auto it = links_.begin(); it != links_.end();) {
 		if (it->second.inMembers && !now.count(it->first)) {
-			ui_ << "  - " << it->second.peer.name << " left\n" << std::flush;
+			leftNow.push_back(it->second.peer.name + " left");
+			for (auto& p : pending_) p.waiting.erase(it->first);
+			rep_.reports.erase(it->first);
+			reportAt_.erase(it->first);
 			if (!it->second.pasted) { it = links_.erase(it); continue; }
 			it->second.inMembers = false;
 		}
 		++it;
 	}
 	members_ = list;
-
-	if (started) {
-		started_ = true;
-		startMs_ = msNow();
-		for (auto it = links_.begin(); it != links_.end();)
-			it = it->second.inMembers ? std::next(it) : links_.erase(it);
-		ui_ << "\n" CLR_BOLD "  Test started with " << members_.size() << " members" CLR_RESET "\n"
-			<< std::flush;
+	const std::string count = " · " + std::to_string(members_.size()) + " in the room";
+	for (const auto& t : leftNow) note(CLR_YELLOW, "←", t + count);
+	for (const auto& t : joinedNow) note(CLR_CYAN, "→", t + count);
+	if (members_.size() <= 1 && !waitingShown_) {
+		waitingShown_ = true;
+		note(CLR_BLUE, "…", "waiting for others to join");
 	}
+	if (members_.size() > 1) waitingShown_ = false;
+}
+
+MemberReport Group::myReport() const {
+	MemberReport mine;
+	mine.member = me_.info.token;
+	for (const auto& gm : members_) {
+		auto it = links_.find(gm.info.token);
+		if (it == links_.end()) continue;
+		const Link& l = it->second;
+		LinkReport lr;
+		lr.peer      = gm.info.token;
+		lr.inbound   = l.inbound && !l.down;
+		lr.outbound  = l.outbound && !l.down;
+		lr.measured  = !l.rtts.empty() || !l.inSeen.empty();
+		lr.path      = l.path;
+		lr.connectMs = l.connectMs;
+		std::vector<uint32_t> r(l.rtts.begin(), l.rtts.end());
+		fillRttStats(r, lr.stats);
+		lr.stats.pingsSent     = std::min<uint32_t>(l.pingSeq, kWindow);
+		lr.stats.pongsReceived = static_cast<uint32_t>(l.rtts.size());
+		lr.stats.pingsReceived = static_cast<uint32_t>(l.inSeen.size());
+		lr.pingsExpected       = l.pingsExpected();
+		mine.links.push_back(lr);
+	}
+	return mine;
+}
+
+void Group::sendReport() {
+	rep_.reports[me_.info.token] = myReport();
+	reportAt_[me_.info.token]    = msNow();
+	GroupMsg m;
+	m.type   = GroupType::Report;
+	m.have   = static_cast<uint8_t>(std::min<size_t>(rep_.reports.size(), 255));
+	m.report = rep_.reports[me_.info.token];
+	sendToCoord(m);
+}
+
+GroupReport Group::status() {
+	rep_.reports[me_.info.token] = myReport();
+	reportAt_[me_.info.token]    = msNow();
+	GroupReport r = rep_;
+	r.members = members_;
+	const uint64_t now = msNow();
+	r.reportAgeMs.clear();
+	for (const auto& kv : reportAt_) r.reportAgeMs[kv.first] = now - kv.second;
+	size_t have = 0;
+	for (const auto& gm : members_) have += r.reports.count(gm.info.token);
+	r.complete = have == members_.size();
+	r.pairs    = analyzePairs(members_, r.reports);
+	return r;
 }
 
 // ── links ───────────────────────────────────────────────────────────────────
@@ -338,9 +523,9 @@ Link& Group::addLink(const GroupMember& m) {
 	l.createdMs = msNow();
 	int spray   = popt_.spray >= 0 ? popt_.spray : (m.info.symmetricMapping ? 16 : 0);
 	l.targets   = buildTargets(me_.info, m.info, spray, popt_.allowLan);
-	if (popt_.log)
+	if (log_)
 		for (const auto& t : l.targets)
-			*popt_.log << CLR_BLUE "  target " << m.name << " " << t.addr.str()
+			*log_ << CLR_BLUE "  target " << m.name << " " << t.addr.str()
 				<< " (" << t.kind << ")\n" CLR_RESET;
 	return l;
 }
@@ -357,16 +542,6 @@ void Group::sendPair(Link& l, MsgType type, const StunAddress& to, uint32_t seq,
 	sock_.sendTo(encodeMsg(m), to);
 }
 
-void Group::sendResult(Link& l) {
-	PeerMsg m;
-	m.type  = MsgType::Result;
-	m.from  = me_.info.token;
-	m.to    = l.peer.info.token;
-	m.flags = kMsgFlagHeard;
-	m.stats = l.stats;
-	sock_.sendTo(encodeMsg(m), l.addr);
-}
-
 void Group::onPairMsg(const PeerMsg& m, const StunAddress& from) {
 	if (m.to != me_.info.token) return;
 	Link* lp = link(m.from);
@@ -380,16 +555,18 @@ void Group::onPairMsg(const PeerMsg& m, const StunAddress& from) {
 		l.path    = PathKind::Reflexive;
 		for (const auto& t : l.targets)
 			if (t.addr == from) l.path = pathKindFromId(t.kind);
-		if (popt_.log)
-			*popt_.log << CLR_GREEN "  ✓ first packet from " << l.peer.name << " at "
-				<< from.str() << "\n" CLR_RESET;
+		if (log_) *log_ << "  first packet from " << l.peer.name << " at " << from.str() << "\n";
 	}
 	if ((m.flags & kMsgFlagHeard) || m.type != MsgType::Probe) l.outbound = true;
 	if (l.both() && !l.announced) {
 		l.announced = true;
 		l.connectMs = static_cast<int>(msNow() - l.createdMs);
-		ui_ << CLR_GREEN "  ✓ " CLR_RESET << l.peer.name << " connected ("
-			<< pathKindId(l.path) << ", " << l.addr.str() << ")\n" << std::flush;
+		std::string extra = l.failNoticed ? ", chat now goes direct" : "";
+		note(CLR_GREEN, "✓", "direct link to " + l.peer.name + " (" + pathKindId(l.path) + ")" + extra);
+	}
+	if (l.down) {
+		l.down = false;
+		note(CLR_GREEN, "✓", "direct link to " + l.peer.name + " is back");
 	}
 
 	switch (m.type) {
@@ -398,40 +575,213 @@ void Group::onPairMsg(const PeerMsg& m, const StunAddress& from) {
 			if (!(m.flags & kMsgFlagHeard)) sendPair(l, MsgType::Probe, from, ++l.probeSeq);
 			break;
 		case MsgType::Ping:
-			if (l.pingSeen.insert(m.seq).second) ++l.stats.pingsReceived;
+			l.notePing(m.seq);
 			sendPair(l, MsgType::Pong, from, m.seq, m.timeUs);
 			break;
 		case MsgType::Pong: {
 			uint64_t now = nowUs();
-			if (l.measured && m.seq < l.stats.pingsSent && m.timeUs <= now &&
-				l.pongSeen.insert(m.seq).second) {
+			if (m.seq < l.pingSeq && m.timeUs <= now && l.pongSeen.insert(m.seq).second) {
 				l.rtts.push_back(static_cast<uint32_t>(std::min<uint64_t>(now - m.timeUs, UINT32_MAX)));
-				++l.stats.pongsReceived;
+				while (l.rtts.size() > kWindow) l.rtts.pop_front();
+				while (!l.pongSeen.empty() && *l.pongSeen.begin() + 4 * kWindow < l.pingSeq)
+					l.pongSeen.erase(l.pongSeen.begin());
 			}
 			break;
 		}
 		case MsgType::Result:
-			l.gotResult = true;
-			if (l.doneMeasuring) sendResult(l);
 			break;
 	}
 }
 
-void Group::punchRound(uint64_t now, bool keepalive) {
+void Group::tickLinks(uint64_t now) {
 	for (auto& kv : links_) {
 		Link& l = kv.second;
-		if (now < l.nextProbeMs) continue;
 		if (l.both()) {
-			if (!keepalive || l.measured) continue;
-			sendPair(l, MsgType::Probe, l.addr, ++l.probeSeq);
-			l.nextProbeMs = now + 1000;
-		} else if (l.inbound) {
-			sendPair(l, MsgType::Probe, l.addr, ++l.probeSeq);
-			l.nextProbeMs = now + 200;
-		} else {
-			for (const auto& t : l.targets) sendPair(l, MsgType::Probe, t.addr, ++l.probeSeq);
-			l.nextProbeMs = now + 200;
+			if (now >= l.nextPingMs) {
+				sendPair(l, MsgType::Ping, l.addr, l.pingSeq++, nowUs());
+				l.nextPingMs = now + kPingMs;
+			}
+			if (!l.down && now - l.lastHeardMs > kLinkDownMs) {
+				l.down = true;
+				note(CLR_YELLOW, "!", "lost the direct link to " + l.peer.name);
+			}
+			continue;
 		}
+		const bool fast = now < l.createdMs + static_cast<uint64_t>(popt_.punchSecs) * 1000;
+		if (!fast && !l.failNoticed && l.inMembers) {
+			l.failNoticed = true;
+			std::string how = coordReachable()
+				? std::string("; chat goes through the ") + (rep_.viaServer ? "server" : "host")
+				: "";
+			note(CLR_RED, "✗", "no direct path to " + l.peer.name + how);
+		}
+		if (now < l.nextProbeMs) continue;
+		if (l.inbound) sendPair(l, MsgType::Probe, l.addr, ++l.probeSeq);
+		else for (const auto& t : l.targets) sendPair(l, MsgType::Probe, t.addr, ++l.probeSeq);
+		l.nextProbeMs = now + (fast ? kPunchFastMs : kPunchSlowMs);
+	}
+}
+
+// ── chat ────────────────────────────────────────────────────────────────────
+
+// Directly when there is a working link, else through the coordinator.
+void Group::sendMember(uint32_t token, GroupMsg m, bool direct) {
+	m.from = me_.info.token;
+	m.to   = token;
+	Link* l = link(token);
+	if (direct && l && l->up()) {
+		sock_.sendTo(encodeGroupMsg(m), l->addr);
+		return;
+	}
+	if (!coordReachable()) return;
+	GroupMsg r;
+	r.type        = GroupType::Relay;
+	r.relayTarget = token;
+	r.relayData   = encodeGroupMsg(m);
+	sendToCoord(r);
+}
+
+void Group::onChatMsg(const GroupMsg& m, const StunAddress& from) {
+	if (m.to != me_.info.token) return;
+	bool member = false;
+	for (const auto& gm : members_) member = member || gm.info.token == m.from;
+	Link* l = link(m.from);
+	if (!member && !l) return;
+	// Answer the way it came: directly, or back through the coordinator.
+	const bool direct = l && from.valid && l->addr == from;
+	if (direct) l->lastHeardMs = msNow();
+
+	switch (m.type) {
+		case GroupType::Chat: {
+			GroupMsg ack;
+			ack.type   = GroupType::ChatAck;
+			ack.chatId = m.chatId;
+			sendMember(m.from, ack, direct);
+			if (seenChat_.insert({m.from, m.chatId}).second && !m.text.empty())
+				say(nameOf(m.from), CLR_CYAN, sanitizeText(m.text));
+			break;
+		}
+		case GroupType::ChatAck:
+			for (auto& p : pending_)
+				if (p.id == m.chatId) p.waiting.erase(m.from);
+			break;
+		case GroupType::Bye:
+			// The coordinator's member list says "left"; without a coordinator
+			// this is the only notice.
+			if (!coordReachable() && l && l->inMembers) {
+				note(CLR_YELLOW, "←", l->peer.name + " left");
+				for (auto& p : pending_) p.waiting.erase(m.from);
+				links_.erase(m.from);
+				members_.erase(std::remove_if(members_.begin(), members_.end(),
+					[&](const GroupMember& g) { return g.info.token == m.from; }), members_.end());
+			}
+			break;
+		default:
+			break;
+	}
+}
+
+void Group::tickChat(uint64_t now) {
+	for (auto it = pending_.begin(); it != pending_.end();) {
+		Pending& p = *it;
+		if (p.waiting.empty()) { it = pending_.erase(it); continue; }
+		if (now >= p.nextMs) {
+			if (p.tries >= kChatTries) {
+				std::vector<std::string> who;
+				for (uint32_t t : p.waiting) who.push_back(nameOf(t));
+				note(CLR_RED, "✗", "\"" + (p.text.size() > 30 ? p.text.substr(0, 27) + "..." : p.text) +
+					"\" did not reach " + joinList(who));
+				it = pending_.erase(it);
+				continue;
+			}
+			for (uint32_t t : p.waiting) {
+				GroupMsg c;
+				c.type   = GroupType::Chat;
+				c.chatId = p.id;
+				c.text   = p.text;
+				sendMember(t, c, true);
+			}
+			++p.tries;
+			p.nextMs = now + kChatRetryMs;
+		}
+		++it;
+	}
+}
+
+void Group::onInput(const std::string& raw) {
+	std::string line = sanitizeText(raw);
+	auto start = line.find_first_not_of(' ');
+	if (start == std::string::npos) return;
+	line = line.substr(start);
+
+	if (line[0] == '/') { command(line); return; }
+
+	// The host without a server pastes a joiner's code to let it in.
+	if (looksLikePeerCode(line) && room_) {
+		PeerInfo p;
+		std::string err;
+		if (!decodePeerCode(line, p, err)) { note(CLR_RED, "✗", err); return; }
+		if (p.token == me_.info.token || p.groupHost) {
+			note(CLR_RED, "✗", "that is a group code — paste the code a joiner printed");
+			return;
+		}
+		if (p.family != me_.info.family) {
+			note(CLR_RED, "✗", "that member uses the other IP version (-4 / -6)");
+			return;
+		}
+		if (link(p.token)) { note(CLR_BLUE, "·", "already known"); return; }
+		GroupMember gm;
+		gm.info = p;
+		gm.name = "joiner";
+		addLink(gm).pasted = true;
+		note(CLR_BLUE, "·", "letting that member in — it appears once its hello gets through");
+		return;
+	}
+
+	say("you", CLR_GREEN, line);
+	Pending p;
+	p.id   = ++chatId_;
+	p.text = line;
+	for (const auto& gm : members_)
+		if (gm.info.token != me_.info.token) p.waiting.insert(gm.info.token);
+	if (p.waiting.empty()) {
+		note(CLR_YELLOW, "·", "nobody else is here yet");
+		return;
+	}
+	pending_.push_back(p);
+	tickChat(msNow());
+}
+
+void Group::command(const std::string& line) {
+	std::string cmd = line.substr(0, line.find(' '));
+	for (auto& c : cmd) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	if (cmd == "/quit" || cmd == "/exit" || cmd == "/q") {
+		quit_ = true;
+	} else if (cmd == "/status") {
+		std::ostringstream os;
+		printGroupStatus(os, status());
+		scr_.lines(os.str());
+	} else if (cmd == "/who") {
+		for (const auto& gm : members_) {
+			std::string state;
+			if (gm.info.token == me_.info.token) {
+				state = CLR_CYAN "you" CLR_RESET;
+			} else if (const Link* l = link(gm.info.token)) {
+				int64_t rtt = l->rttAvgUs();
+				state = l->up() ? CLR_GREEN "direct" CLR_RESET + std::string(rtt >= 0 ? ", " + fmtMs(rtt) : "")
+					: l->down ? CLR_YELLOW "link lost" CLR_RESET
+					: l->failNoticed ? CLR_RED "no direct path" CLR_RESET
+					: CLR_BLUE "connecting..." CLR_RESET;
+			}
+			scr_.line("    " + pad(gm.name, 17) + pad(natLabel(gm.info), 24) + state);
+		}
+	} else {
+		if (cmd != "/help") note(CLR_YELLOW, "?", "unknown command " + cmd);
+		scr_.line("    /status   paths, RTT, jitter and loss between everyone (only you see it)");
+		scr_.line("    /who      who is here and how you reach them");
+		scr_.line("    /quit     leave (also Ctrl-C, or Ctrl-D on an empty line)");
+		scr_.line("    Anything else is sent to everyone as plain text (not encrypted).");
+		if (room_) scr_.line("    Paste a joiner's NC1- code to let it in through your NAT.");
 	}
 }
 
@@ -446,26 +796,47 @@ void Group::onDatagram(const uint8_t* buf, ssize_t n, const StunAddress& from) {
 	}
 	GroupMsg gm;
 	if (!decodeGroupMsg(buf, static_cast<size_t>(n), gm)) return; // STUN etc.
-	if (gm.type == GroupType::Chat || gm.type == GroupType::ChatAck || gm.type == GroupType::Bye) {
-		onChatMsg(gm, from);
-		return;
-	}
-	if (room_ && gm.to == me_.info.token &&
-		(gm.type == GroupType::Hello || gm.type == GroupType::Start || gm.type == GroupType::Report)) {
-		route(room_->onMessage(gm, from, msNow()));
-		return;
+	switch (gm.type) {
+		case GroupType::Chat:
+		case GroupType::ChatAck:
+			onChatMsg(gm, from);
+			return;
+		case GroupType::Bye:
+			// To a host this is both "left the chat" and "left the room".
+			if (room_ && gm.to == me_.info.token) route(room_->onMessage(gm, from, msNow()));
+			else onChatMsg(gm, from);
+			return;
+		case GroupType::Hello:
+		case GroupType::Start:
+		case GroupType::Report:
+		case GroupType::Relay:
+			if (room_ && gm.to == me_.info.token) {
+				route(room_->onMessage(gm, from, msNow()));
+				return;
+			}
+			break;
+		default:
+			break;
 	}
 	onCoordMsg(gm, from);
 }
 
-void Group::pump(int waitMs, bool readStdin) {
+void Group::drainLog() {
+	if (log_ != &logBuf_) return;
+	std::string s = logBuf_.str();
+	size_t end = s.rfind('\n');
+	if (end == std::string::npos) return;
+	scr_.lines(s.substr(0, end));
+	logBuf_.str(s.substr(end + 1));
+	logBuf_.seekp(0, std::ios::end);
+}
+
+void Group::pump(int waitMs) {
 	pollfd fds[2] = {{sock_.fd(), POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
-	const bool useStdin = readStdin && stdinOpen_;
-	int r = ::poll(fds, useStdin ? 2 : 1, std::max(waitMs, 0));
+	int r = ::poll(fds, stdinOpen_ ? 2 : 1, std::max(waitMs, 0));
 	if (r <= 0) return;
 	if (fds[0].revents & (POLLIN | POLLERR)) { // reading also clears ICMP errors
 		uint8_t buf[1500];
-		// Drain what is queued, but don't starve the timers.
 		for (int i = 0; i < 64; ++i) {
 			StunAddress from;
 			ssize_t n = sock_.recvFrom(buf, sizeof(buf), 0, from);
@@ -473,428 +844,107 @@ void Group::pump(int waitMs, bool readStdin) {
 			onDatagram(buf, n, from);
 		}
 	}
-	if (useStdin && (fds[1].revents & (POLLIN | POLLHUP))) {
+	if (stdinOpen_ && (fds[1].revents & (POLLIN | POLLHUP))) {
 		char cbuf[512];
 		ssize_t n = ::read(STDIN_FILENO, cbuf, sizeof(cbuf));
 		if (n <= 0) {
 			stdinOpen_ = false;
-			if (chatting_) chatQuit_ = true;
-			else ui_ << "\n  (stdin closed — the group cannot be started from here any more)\n";
+			if (!opt_.durationSecs) quit_ = true;
 			return;
 		}
-		stdinBuf_.append(cbuf, static_cast<size_t>(n));
-		size_t nl;
-		while ((nl = stdinBuf_.find('\n')) != std::string::npos) {
-			std::string one = stdinBuf_.substr(0, nl);
-			stdinBuf_.erase(0, nl + 1);
-			onStdinLine(one);
+		std::vector<std::string> lines;
+		if (scr_.interactive()) {
+			bool q = false;
+			if (scr_.editor().feed(cbuf, static_cast<size_t>(n), lines, q)) scr_.redraw();
+			if (q) quit_ = true;
+		} else {
+			stdinBuf_.append(cbuf, static_cast<size_t>(n));
+			size_t nl;
+			while ((nl = stdinBuf_.find('\n')) != std::string::npos) {
+				std::string l = stdinBuf_.substr(0, nl);
+				if (!l.empty() && l.back() == '\r') l.pop_back();
+				lines.push_back(l);
+				stdinBuf_.erase(0, nl + 1);
+			}
+		}
+		for (const auto& l : lines) {
+			if (quit_) break;
+			onInput(l);
 		}
 	}
 }
 
-void Group::onStdinLine(const std::string& line) {
-	if (chatting_) { onChatLine(line); return; }
-	if (line.find_first_not_of(" \t\r") == std::string::npos) {
-		if (members_.size() < 2) {
-			ui_ << CLR_YELLOW "  Nobody has joined yet." CLR_RESET "\n" << std::flush;
-			return;
-		}
-		if (room_) route(room_->start(msNow()));
-		else startRequested_ = true;
-		return;
-	}
-	PeerInfo p;
-	std::string err;
-	if (!decodePeerCode(line, p, err)) {
-		ui_ << CLR_RED "  ✗ " << err << CLR_RESET "\n" << std::flush;
-		return;
-	}
-	if (p.token == me_.info.token || p.groupHost) {
-		ui_ << CLR_RED "  ✗ That is a group code — paste the code a joiner printed.\n" CLR_RESET
-			<< std::flush;
-		return;
-	}
-	if (p.family != me_.info.family) {
-		ui_ << CLR_RED "  ✗ That member uses the other IP version (-4 / -6).\n" CLR_RESET << std::flush;
-		return;
-	}
-	if (link(p.token)) {
-		ui_ << "  (already known)\n" << std::flush;
-		return;
-	}
-	GroupMember gm;
-	gm.info = p;
-	gm.name = p.publicAddr.str();
-	addLink(gm).pasted = true;
-	ui_ << "  Punching toward " << p.publicAddr.str()
-		<< "; it appears in the list once its hello gets through.\n" << std::flush;
-}
+// ── main loop ───────────────────────────────────────────────────────────────
 
-// ── phases ──────────────────────────────────────────────────────────────────
-
-void Group::waitForStart() {
+void Group::run() {
 	const uint64_t t0 = msNow();
-	uint64_t nextHello = t0, nextTick = t0 + 1000;
+	uint64_t nextHello = t0, nextReport = t0 + kReportMs, nextTick = t0;
 	bool hinted = false;
 
-	while (!started_) {
-		uint64_t now = msNow();
-		if (now - t0 > 15 * 60 * 1000)
-			throw std::runtime_error("gave up after waiting 15 minutes for the test to start");
+	if (room_) {
+		header();
+		applyMembers(members_);
+	}
+	scr_.redraw();
+
+	gStop = 0;
+	auto oldInt  = std::signal(SIGINT, onSignal);
+	auto oldTerm = std::signal(SIGTERM, onSignal);
+	struct Restore {
+		void (*i)(int);
+		void (*t)(int);
+		~Restore() { std::signal(SIGINT, i); std::signal(SIGTERM, t); }
+	} restore{oldInt, oldTerm};
+
+	const uint64_t until = opt_.durationSecs ? t0 + static_cast<uint64_t>(opt_.durationSecs) * 1000 : 0;
+	while (!quit_ && !gStop) {
+		const uint64_t now = msNow();
+		if (until && now >= until) break;
 
 		if (room_) {
-			if (now >= nextTick) { route(room_->tick(now)); nextTick = now + 1000; }
+			if (now >= nextTick) { route(room_->tick(now)); nextTick = now + kRoomTickMs; }
 		} else {
 			if (now >= nextHello) {
 				sendHello();
-				if (startRequested_ && joined_) {
-					GroupMsg s;
-					s.type = GroupType::Start;
-					sendToCoord(s);
-				}
-				nextHello = now + (joined_ && !startRequested_ ? 2000 : 500);
+				nextHello = now + (joined_ ? kHelloMs : 500);
 			}
 			if (!joined_ && !hinted && now - t0 > 8000) {
 				hinted = true;
 				if (rep_.viaServer)
 					throw std::runtime_error("no answer from the server at " + opt_.serverAddr +
 						" — is `nat_check serve` running there, and is UDP open?");
-				ui_ << CLR_YELLOW "  Not in the group yet. If the host is behind a strict NAT,\n"
-					"  send the host your code (above) so it can let you in." CLR_RESET "\n" << std::flush;
+				note(CLR_YELLOW, "!", "not in yet. If the host is behind a strict NAT, send it your code:");
+				scr_.line("    " + rep_.myCode);
 			}
-			if (joined_ && now - lastCoordMs_ > 30000)
-				throw std::runtime_error(rep_.viaServer ? "lost contact with the server"
-					: "lost contact with the host");
-		}
-		punchRound(now, true);
-		pump(50, rep_.host);
-	}
-}
-
-void Group::punchAll() {
-	auto pending = [&] {
-		size_t n = 0;
-		for (const auto& kv : links_) n += !kv.second.both();
-		return n;
-	};
-	if (pending() == 0) return;
-	ui_ << "  Connecting to " << pending() << " member" << (pending() == 1 ? "" : "s")
-		<< " (up to " << popt_.punchSecs << " s)...\n" << std::flush;
-	const uint64_t deadline = startMs_ + static_cast<uint64_t>(popt_.punchSecs) * 1000;
-	uint64_t nextDot = msNow() + 5000;
-	while (pending() > 0 && msNow() < deadline) {
-		uint64_t now = msNow();
-		if (now >= nextDot) {
-			ui_ << "  ... still trying " << pending() << " link(s), "
-				<< (deadline - now) / 1000 << " s left\n" << std::flush;
-			nextDot = now + 5000;
-		}
-		punchRound(now, true);
-		pump(20, false);
-	}
-	// Make sure each peer hears that we hear it.
-	for (auto& kv : links_)
-		if (kv.second.inbound)
-			for (int i = 0; i < 3; ++i)
-				sendPair(kv.second, MsgType::Probe, kv.second.addr, ++kv.second.probeSeq);
-}
-
-void Group::measureAll() {
-	std::vector<Link*> ml;
-	for (auto& kv : links_)
-		if (kv.second.both()) { kv.second.measured = true; ml.push_back(&kv.second); }
-	if (ml.empty()) return;
-
-	ui_ << "  Measuring " << ml.size() << " link" << (ml.size() == 1 ? "" : "s") << ": "
-		<< popt_.pings << " pings every " << popt_.intervalMs << " ms each...\n" << std::flush;
-	const uint32_t pings = static_cast<uint32_t>(popt_.pings);
-	const uint64_t t0 = msNow();
-	const uint64_t hardStop = t0 + static_cast<uint64_t>(popt_.intervalMs) * pings + 15000;
-	uint64_t nextPing = t0, lastPing = t0, nextResult = 0;
-	bool pingsDone = false;
-
-	for (;;) {
-		uint64_t now = msNow();
-		if (now >= hardStop) break;
-		if (!pingsDone && ml.front()->stats.pingsSent < pings && now >= nextPing) {
-			for (Link* l : ml) sendPair(*l, MsgType::Ping, l->addr, l->stats.pingsSent++, nowUs());
-			lastPing = now;
-			nextPing = now + static_cast<uint64_t>(popt_.intervalMs);
-		}
-		if (!pingsDone && ml.front()->stats.pingsSent >= pings) {
-			uint32_t maxRtt = 0;
-			bool all = true;
-			for (Link* l : ml) {
-				for (uint32_t r : l->rtts) maxRtt = std::max(maxRtt, r);
-				all = all && l->stats.pongsReceived == l->stats.pingsSent;
-			}
-			uint64_t grace = std::max<uint64_t>(1000, 3ull * maxRtt / 1000);
-			if (all || now >= lastPing + grace) {
-				pingsDone = true;
-				for (Link* l : ml) { fillRttStats(l->rtts, l->stats); l->doneMeasuring = true; }
+			if (joined_ && !coordLost_ && now - lastCoordMs_ > kCoordLostMs) {
+				coordLost_ = true;
+				note(CLR_YELLOW, "!", std::string("lost contact with the ") +
+					(rep_.viaServer ? "server" : "host") +
+					": nobody new can join, chat over direct links goes on");
 			}
 		}
-		if (pingsDone) {
-			bool all = true;
-			for (Link* l : ml) all = all && l->gotResult;
-			if (all) break;
-			if (now >= nextResult) {
-				for (Link* l : ml) if (!l->gotResult) sendResult(*l);
-				nextResult = now + 300;
-			}
-		}
-		const bool morePings = !pingsDone && ml.front()->stats.pingsSent < pings;
-		pump(morePings ? static_cast<int>(std::min<uint64_t>(nextPing > now ? nextPing - now : 0, 50)) : 20,
-		     false);
-	}
-	if (!pingsDone)
-		for (Link* l : ml) { fillRttStats(l->rtts, l->stats); l->doneMeasuring = true; }
-}
-
-void Group::sendReport() {
-	GroupMsg m;
-	m.type   = GroupType::Report;
-	m.have   = static_cast<uint8_t>(rep_.reports.size());
-	m.report = rep_.reports[me_.info.token];
-	sendToCoord(m);
-}
-
-void Group::shareResults() {
-	MemberReport mine;
-	mine.member = me_.info.token;
-	for (const auto& gm : members_) {
-		const Link* l = link(gm.info.token);
-		if (!l) continue;
-		LinkReport lr;
-		lr.peer      = gm.info.token;
-		lr.inbound   = l->inbound;
-		lr.outbound  = l->outbound;
-		lr.measured  = l->measured;
-		lr.path      = l->path;
-		lr.connectMs = l->connectMs;
-		lr.stats     = l->stats;
-		mine.links.push_back(lr);
-	}
-	rep_.reports[me_.info.token] = mine;
-
-	ui_ << "  Sharing results...\n" << std::flush;
-	const uint64_t t0 = msNow();
-	uint64_t nextSend = t0, doneAt = 0;
-	auto haveAll = [&] { return rep_.reports.size() >= members_.size(); };
-	for (;;) {
-		uint64_t now = msNow();
-		if (now >= nextSend) { sendReport(); nextSend = now + 500; }
-		if (room_) {
-			// The host coordinates: stay until everyone has everything.
-			if (room_->allComplete() || now - t0 > 20000) break;
-		} else if (haveAll()) {
-			// Tell the coordinator we're complete, a few times, while still
-			// answering anyone who is a little behind.
-			if (!doneAt) doneAt = now;
-			if (now - doneAt > 1200) break;
-		} else if (now - t0 > 20000) {
-			break;
-		}
-		pump(50, false);
-	}
-	rep_.complete = haveAll();
-}
-
-// ── chat ────────────────────────────────────────────────────────────────────
-
-volatile std::sig_atomic_t gInterrupted = 0;
-void onSigint(int) { gInterrupted = 1; }
-
-std::string Group::chatLabel(uint32_t token) const {
-	for (size_t i = 0; i < members_.size(); ++i)
-		if (members_[i].info.token == token) return label(i) + " " + members_[i].name;
-	return "?";
-}
-
-void Group::printChat(const std::string& who, const std::string& text, const char* color) {
-	char hhmm[8] = "--:--";
-	std::time_t t = std::time(nullptr);
-	if (std::tm* tm = std::localtime(&t)) std::strftime(hhmm, sizeof(hhmm), "%H:%M", tm);
-	// \r + erase line: the message replaces the "> " prompt, which is redrawn.
-	ui_ << "\r\033[2K  " CLR_BLUE << hhmm << CLR_RESET " " << color << CLR_BOLD << who
-		<< CLR_RESET ": " << text << "\n> " << std::flush;
-}
-
-void Group::sendChat(Link& l, GroupType type, uint32_t id, const std::string& text) {
-	GroupMsg m;
-	m.type   = type;
-	m.from   = me_.info.token;
-	m.to     = l.peer.info.token;
-	m.chatId = id;
-	m.text   = text;
-	sock_.sendTo(encodeGroupMsg(m), l.addr);
-}
-
-void Group::onChatMsg(const GroupMsg& m, const StunAddress& from) {
-	if (!chatting_ || m.to != me_.info.token) return;
-	Link* l = link(m.from);
-	if (!l || !l->both()) return;
-	(void)from;
-	l->lastHeardMs = msNow();
-	switch (m.type) {
-		case GroupType::Chat:
-			sendChat(*l, GroupType::ChatAck, m.chatId);
-			if (l->gone) {
-				l->gone = false;
-				ui_ << "\r\033[2K  " << chatLabel(m.from) << " is back\n> " << std::flush;
-			}
-			if (seenChat_.insert({m.from, m.chatId}).second && !m.text.empty())
-				printChat(chatLabel(m.from), m.text, CLR_CYAN);
-			break;
-		case GroupType::ChatAck:
-			for (auto& p : pending_)
-				if (p.id == m.chatId) p.waiting.erase(m.from);
-			break;
-		case GroupType::Bye:
-			if (!l->gone) {
-				l->gone = true;
-				ui_ << "\r\033[2K  " CLR_YELLOW << chatLabel(m.from) << " left the chat"
-					CLR_RESET "\n> " << std::flush;
-			}
-			break;
-		default:
-			break;
-	}
-}
-
-void Group::onChatLine(const std::string& raw) {
-	std::string line = sanitizeText(raw);
-	auto start = line.find_first_not_of(' ');
-	if (start == std::string::npos) { ui_ << "> " << std::flush; return; }
-	line = line.substr(start);
-
-	if (line == "/quit" || line == "/exit" || line == "/q") { chatQuit_ = true; return; }
-	if (line == "/who") {
-		for (size_t i = 0; i < members_.size(); ++i) {
-			const auto& gm = members_[i];
-			ui_ << "  " << label(i) << " " << pad(gm.name, 17);
-			if (gm.info.token == me_.info.token) ui_ << CLR_CYAN "you" CLR_RESET;
-			else if (const Link* l = link(gm.info.token))
-				ui_ << (!l->both() ? CLR_RED "no direct path" CLR_RESET
-					: l->gone ? CLR_YELLOW "left" CLR_RESET : CLR_GREEN "in the chat" CLR_RESET);
-			else ui_ << CLR_RED "no direct path" CLR_RESET;
-			ui_ << "\n";
-		}
-		ui_ << "> " << std::flush;
-		return;
-	}
-	if (line[0] == '/') {
-		ui_ << "  Commands: /who (members), /quit (leave)\n> " << std::flush;
-		return;
+		if (joined_ && now >= nextReport) { sendReport(); nextReport = now + kReportMs; }
+		tickLinks(now);
+		tickChat(now);
+		pump(50);
+		drainLog();
 	}
 
-	Pending p;
-	p.id   = ++chatId_;
-	p.text = line;
-	for (auto& kv : links_)
-		if (kv.second.both() && !kv.second.gone) p.waiting.insert(kv.first);
-	if (p.waiting.empty()) {
-		ui_ << CLR_YELLOW "  (nobody to send to)" CLR_RESET "\n> " << std::flush;
-		return;
-	}
-	pending_.push_back(p);
-	ui_ << "> " << std::flush;
-}
-
-void Group::chat() {
-	std::vector<std::string> reach, noPath;
-	for (size_t i = 0; i < members_.size(); ++i) {
-		const auto& gm = members_[i];
-		if (gm.info.token == me_.info.token) continue;
-		const Link* l = link(gm.info.token);
-		(l && l->both() ? reach : noPath).push_back(label(i) + " " + gm.name);
-	}
-	auto list = [](const std::vector<std::string>& v) {
-		std::string s;
-		for (size_t i = 0; i < v.size(); ++i) s += (i ? ", " : "") + v[i];
-		return s;
-	};
-	if (reach.empty()) {
-		ui_ << "  (no chat: no member is reachable directly)\n";
-		return;
-	}
-	ui_ << CLR_BOLD "  Chat" CLR_RESET " with " << list(reach)
-		<< " — plain text, sent directly, not encrypted.\n";
-	if (!noPath.empty())
-		ui_ << CLR_YELLOW "  No direct path to " << list(noPath) << ": they won't see your messages."
-			CLR_RESET "\n";
-	ui_ << "  Type a message and press Enter. /who lists members, /quit leaves.\n> " << std::flush;
-
-	chatting_ = true;
-	gInterrupted = 0;
-	auto oldHandler = std::signal(SIGINT, onSigint);
-	const uint64_t t0 = msNow();
-	for (auto& kv : links_) kv.second.lastHeardMs = std::max(kv.second.lastHeardMs, t0);
-	uint64_t nextKeep = t0;
-
-	while (!chatQuit_ && !gInterrupted) {
-		uint64_t now = msNow();
-		// Keep every NAT mapping open, and notice members that went away.
-		if (now >= nextKeep) {
-			for (auto& kv : links_) {
-				Link& l = kv.second;
-				if (!l.both()) continue;
-				sendPair(l, MsgType::Probe, l.addr, ++l.probeSeq);
-				if (!l.gone && now - l.lastHeardMs > 30000) {
-					l.gone = true;
-					ui_ << "\r\033[2K  " CLR_YELLOW << chatLabel(kv.first)
-						<< " stopped answering" CLR_RESET "\n> " << std::flush;
-				}
-			}
-			nextKeep = now + 5000;
-		}
-		// Resend until every recipient acked, 6 tries over ~3 s.
-		for (auto it = pending_.begin(); it != pending_.end();) {
-			Pending& p = *it;
-			if (p.waiting.empty()) { it = pending_.erase(it); continue; }
-			if (now >= p.nextMs) {
-				if (p.tries >= 6) {
-					std::string who;
-					for (uint32_t t : p.waiting) who += (who.empty() ? "" : ", ") + chatLabel(t);
-					ui_ << "\r\033[2K  " CLR_RED "(not delivered to " << who << ")" CLR_RESET
-						"\n> " << std::flush;
-					it = pending_.erase(it);
-					continue;
-				}
-				for (uint32_t t : p.waiting)
-					if (Link* l = link(t)) sendChat(*l, GroupType::Chat, p.id, p.text);
-				++p.tries;
-				p.nextMs = now + 500;
-			}
-			++it;
-		}
-		bool anyone = false;
-		for (const auto& kv : links_) anyone = anyone || (kv.second.both() && !kv.second.gone);
-		if (!anyone && pending_.empty()) {
-			ui_ << "\r\033[2K  Everyone else has left.\n";
-			break;
-		}
-		pump(100, true);
-	}
-
-	for (int i = 0; i < 3; ++i)
+	// Say goodbye: to every member directly, and to the coordinator.
+	for (int i = 0; i < 2; ++i) {
+		GroupMsg bye;
+		bye.type = GroupType::Bye;
 		for (auto& kv : links_)
-			if (kv.second.both() && !kv.second.gone) sendChat(kv.second, GroupType::Bye);
-	std::signal(SIGINT, oldHandler);
-	chatting_ = false;
-	ui_ << "\r\033[2K  Left the chat.\n" << std::flush;
-}
-
-void Group::run() {
-	waitForStart();
-	punchAll();
-	measureAll();
-	shareResults();
-	rep_.members = members_;
-	rep_.pairs   = analyzePairs(members_, rep_.reports);
+			if (kv.second.up()) sendMember(kv.first, bye, true);
+		if (!room_ && joined_) sendToCoord(bye);
+	}
+	scr_.clearInput();
+	note(CLR_BLUE, "·", "you left");
 }
 
 } // namespace
+
+// ── setup ───────────────────────────────────────────────────────────────────
 
 GroupReport runGroup(const GroupOptions& opt) {
 	const PeerOptions& popt = opt.peer;
@@ -938,14 +988,14 @@ GroupReport runGroup(const GroupOptions& opt) {
 	}
 
 	GroupMember me;
-	me.name             = sanitizeName(opt.name.empty() ? defaultName() : opt.name);
+	me.name = sanitizeName(opt.name.empty() ? defaultName() : opt.name);
 	if (me.name.empty()) me.name = "member";
-	me.info.family      = popt.family;
-	me.info.token       = randomToken();
-	rep.myToken         = me.info.token;
+	me.info.family = popt.family;
+	me.info.token  = randomToken();
+	rep.myToken    = me.info.token;
 
 	if (popt.detect) {
-		ui << "  Step 1/3 — detecting this network's NAT type..." << std::endl;
+		ui << "  NAT type   : " << (popt.log ? "detecting...\n" : "") << std::flush;
 		DetectOptions d;
 		d.family       = popt.family;
 		d.extraServers = popt.extraServers;
@@ -954,62 +1004,58 @@ GroupReport runGroup(const GroupOptions& opt) {
 		rep.detect     = checkNat(d);
 		rep.detectRan  = true;
 		me.info.natType = rep.detect.type;
-		ui << "  NAT type   : " << natTypeColor(rep.detect.type) << CLR_BOLD
-			<< natTypeName(rep.detect.type) << CLR_RESET << "\n";
+		if (popt.log) ui << "  NAT type   : ";
+		ui << natTypeColor(rep.detect.type) << CLR_BOLD << natTypeName(rep.detect.type)
+			<< CLR_RESET "\n";
 		if (rep.detect.type == NatType::UdpBlocked)
-			throw std::runtime_error("UDP is blocked on this network — a direct test cannot work");
-	} else {
-		ui << "  Step 1/3 — NAT type detection skipped (--no-detect)" << std::endl;
+			throw std::runtime_error("UDP is blocked on this network — direct links cannot work");
 	}
 
 	UdpSocket sock(popt.family);
 	sock.bind(popt.localPort);
 	me.info.localAddr = localOutboundAddr(popt.family, sock.localPort());
-	ui << "  Step 2/3 — finding this socket's public address..." << std::endl;
 	StunAddress keepalive;
 	discoverMapping(sock, popt, me.info, keepalive);
-	ui << "  Public     : " CLR_CYAN << me.info.publicAddr.str() << CLR_RESET
-		<< (me.info.symmetricMapping ? CLR_YELLOW "  (changes per destination — symmetric)" CLR_RESET : "")
-		<< "\n  Name       : " << me.name << "\n";
+	if (me.info.symmetricMapping)
+		ui << CLR_YELLOW "  This network changes your public port per destination (symmetric);\n"
+			"  direct links to strict NATs may fail." CLR_RESET "\n";
 	rep.myCode = encodePeerCode(me.info);
 
-	Group g(opt, sock, rep, me);
-	ui << "\n  Step 3/3 — ";
 	if (rep.host && rep.viaServer) {
-		ui << "opening a room on " << opt.serverAddr << "...\n" << std::flush;
-		g.useServer(server, 0);
+		ui << "  Opening a room on " << opt.serverAddr << "...\n";
 	} else if (rep.host) {
 		PeerInfo inv = me.info;
 		inv.groupHost  = true;
 		rep.inviteCode = encodePeerCode(inv);
-		ui << "hosting a group\n\n" CLR_BOLD "  Group code : " CLR_RESET CLR_GREEN CLR_BOLD
-			<< rep.inviteCode << CLR_RESET "\n"
+		ui << "  Group code : " CLR_GREEN CLR_BOLD << rep.inviteCode << CLR_RESET "\n"
 			<< "  Others join with: nat_check group --join <group code>\n";
 		const bool open = me.info.natType == NatType::OpenInternet || me.info.natType == NatType::FullCone;
 		if (!open)
-			ui << CLR_YELLOW "  Your NAT is "
-				<< (me.info.natType == NatType::Unknown ? "unknown" : natTypeName(me.info.natType))
-				<< ": joiners can only get in after you send to them. Paste\n"
-				"  each joiner's code here (one per line) when they show it to you.\n"
-				"  Tip: with `nat_check serve` on a public server nobody has to paste back." CLR_RESET "\n";
-		ui << "\n" CLR_BOLD "  Press Enter to start" CLR_RESET " once everyone has joined.\n" << std::flush;
-		g.hostLocally();
+			ui << CLR_YELLOW "  Your NAT may be strict: if someone can't get in, paste their code\n"
+				"  here to let them in. (With a server, -S, nobody has to.)" CLR_RESET "\n";
 	} else if (rep.viaServer) {
-		ui << "joining room " << encodeRoomCode(room) << " on " << opt.serverAddr << "...\n" << std::flush;
-		g.useServer(server, room);
+		rep.inviteCode = encodeRoomCode(room);
+		ui << "  Joining room " << rep.inviteCode << " on " << opt.serverAddr << "...\n";
 	} else {
-		ui << "joining " << hostInfo.publicAddr.str() << "...\n"
-			<< "  Your code  : " CLR_GREEN << rep.myCode << CLR_RESET "\n"
-			<< "  (the host needs it only if its NAT is strict and you don't show up)\n" << std::flush;
-		g.joinHost(hostInfo);
+		ui << "  Joining the host...\n";
 	}
+	ui << std::flush;
+
+	// The chat screen: when input and output are both the terminal.
+	const int uiFd = popt.ui == &std::cerr ? STDERR_FILENO : STDOUT_FILENO;
+	RawTerminal raw(isatty(uiFd) ? STDIN_FILENO : -1);
+	Screen screen(ui, uiFd, raw.active());
+
+	Group g(opt, sock, rep, me, screen);
+	if (rep.host && rep.viaServer) g.useServer(server, 0);
+	else if (rep.host)             g.hostLocally();
+	else if (rep.viaServer)        g.useServer(server, room);
+	else                           g.joinHost(hostInfo);
 	g.run();
-	if (opt.onResult) opt.onResult(rep);
-	if (opt.chat) g.chat();
-	return rep;
+	return g.status();
 }
 
-// ── Reporting ───────────────────────────────────────────────────────────────
+// ── status ──────────────────────────────────────────────────────────────────
 
 bool groupAllConnected(const GroupReport& r) {
 	if (r.pairs.empty()) return false;
@@ -1020,8 +1066,6 @@ bool groupAllConnected(const GroupReport& r) {
 
 namespace {
 
-
-
 const PairResult* pairOf(const GroupReport& r, size_t a, size_t b) {
 	if (a > b) std::swap(a, b);
 	for (const auto& p : r.pairs)
@@ -1031,27 +1075,31 @@ const PairResult* pairOf(const GroupReport& r, size_t a, size_t b) {
 
 } // namespace
 
-void printGroupReport(const GroupReport& r) {
-	std::cout << "\n" CLR_BOLD "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-		"  Group Result\n" CLR_RESET
-		"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n";
+void printGroupStatus(std::ostream& os, const GroupReport& r) {
+	os << "\n" CLR_BOLD "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+		"  Status\n"
+		"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" CLR_RESET "\n";
 	const size_t n = r.members.size();
 	for (size_t i = 0; i < n; ++i) {
 		const auto& m = r.members[i];
-		std::cout << "  " CLR_BOLD << label(i) << CLR_RESET "  " << pad(m.name, 17)
+		os << "  " CLR_BOLD << label(i) << CLR_RESET "  " << pad(m.name, 17)
 			<< pad(m.info.publicAddr.str(), 24) << natLabel(m.info)
 			<< (m.info.token == r.myToken ? CLR_CYAN "  (you)" CLR_RESET : "") << "\n";
 	}
+	if (n < 2) {
+		os << "\n  Nobody else is here yet.\n\n";
+		return;
+	}
 
-	// Matrix: row = whose pings, column = to whom.
 	constexpr size_t kCell = 10;
-	std::cout << "\n" CLR_BOLD "  Round trip" CLR_RESET " (row's pings to column)\n     ";
-	for (size_t j = 0; j < n; ++j) std::cout << CLR_BOLD << rpad(label(j), kCell) << CLR_RESET;
-	std::cout << "\n";
+	os << "\n" CLR_BOLD "  Round trip" CLR_RESET " (row's pings to column, last minute)\n     ";
+	for (size_t j = 0; j < n; ++j) os << CLR_BOLD << rpad(label(j), kCell) << CLR_RESET;
+	os << "\n";
 	for (size_t i = 0; i < n; ++i) {
-		std::cout << "    " CLR_BOLD << label(i) << CLR_RESET;
+		os << "    " CLR_BOLD << label(i) << CLR_RESET;
 		for (size_t j = 0; j < n; ++j) {
-			std::string cell, color;
+			std::string cell;
+			const char* color = "";
 			if (i == j) {
 				cell = "—";
 			} else if (const PairResult* p = pairOf(r, i, j)) {
@@ -1061,52 +1109,55 @@ void printGroupReport(const GroupReport& r) {
 				else if (p->aToB || p->bToA)    { cell = "1-way";    color = CLR_YELLOW; }
 				else                            { cell = "✗";        color = CLR_RED; }
 			}
-			std::cout << color << rpad(cell, kCell) << (color.empty() ? "" : CLR_RESET);
+			os << color << rpad(cell, kCell) << (*color ? CLR_RESET : "");
 		}
-		std::cout << "\n";
+		os << "\n";
 	}
 
-	std::cout << "\n" CLR_BOLD "  Pairs\n" CLR_RESET;
+	os << "\n" CLR_BOLD "  Pairs" CLR_RESET "\n";
 	size_t ok = 0;
 	for (const auto& p : r.pairs) {
 		const std::string A = label(p.a), B = label(p.b);
-		std::cout << "    " << A << " ↔ " << B << "  ";
+		os << "    " << A << " ↔ " << B << "  ";
 		if (p.connected()) {
 			++ok;
-			std::cout << CLR_GREEN "works   " CLR_RESET << pad(pathKindId(p.path), 15);
+			os << CLR_GREEN "works   " CLR_RESET << pad(pathKindId(p.path), 15);
 			int64_t rtt = p.rttAbUs >= 0 ? p.rttAbUs : p.rttBaUs;
-			if (rtt >= 0) std::cout << "RTT " << fmtMs(rtt);
-			if (p.jitterUs >= 0) std::cout << ", jitter " << fmtMs(p.jitterUs);
-			if (p.measured)
-				std::cout << ", loss " << A << "→" << B << " " << p.lossAbPct << "%  "
-					<< B << "→" << A << " " << p.lossBaPct << "%";
+			if (rtt >= 0) os << "RTT " << fmtMs(rtt);
+			if (p.jitterUs >= 0) os << ", jitter " << fmtMs(p.jitterUs);
+			if (p.lossAbPct >= 0 || p.lossBaPct >= 0) {
+				auto pct = [](int v) { return v >= 0 ? std::to_string(v) + "%" : std::string("?"); };
+				os << ", loss " << A << "→" << B << " " << pct(p.lossAbPct) << "  "
+					<< B << "→" << A << " " << pct(p.lossBaPct);
+			}
 		} else if (p.aToB || p.bToA) {
-			std::cout << CLR_YELLOW "one-way " CLR_RESET << (p.aToB ? A + " → " + B : B + " → " + A)
-				<< " only";
+			os << CLR_YELLOW "one-way " CLR_RESET << (p.aToB ? A + " → " + B : B + " → " + A) << " only";
 		} else {
-			std::cout << CLR_RED "no path " CLR_RESET << "(predicted "
-				<< p2pVerdictName(p.prediction.verdict) << ")";
+			os << CLR_RED "no path " CLR_RESET << "(predicted " << p2pVerdictName(p.prediction.verdict) << ")";
 		}
 		if (!p.connected() && p.via >= 0)
-			std::cout << CLR_YELLOW "; both reach " << label(static_cast<size_t>(p.via))
+			os << CLR_YELLOW "; both reach " << label(static_cast<size_t>(p.via))
 				<< ", which could relay for them" CLR_RESET;
-		if (p.missingReport) std::cout << CLR_YELLOW "  (one side's results missing)" CLR_RESET;
-		std::cout << "\n";
+		os << "\n";
 	}
 
-	std::cout << "\n  " CLR_BOLD "Verdict:" CLR_RESET " ";
-	if (r.pairs.empty())
-		std::cout << CLR_YELLOW "Nobody else took part." CLR_RESET "\n";
-	else if (ok == r.pairs.size())
-		std::cout << CLR_GREEN "Every pair connects directly (" << ok << "/" << r.pairs.size()
-			<< ")." CLR_RESET "\n";
-	else
-		std::cout << (ok ? CLR_YELLOW : CLR_RED) << ok << " of " << r.pairs.size()
-			<< " pairs connect directly." CLR_RESET "\n";
-	if (!r.complete)
-		std::cout << CLR_YELLOW "  Not every member's results arrived; those pairs show only\n"
-			"  what the other side saw." CLR_RESET "\n";
-	std::cout << "\n";
+	std::vector<std::string> stale, missing;
+	for (size_t i = 0; i < n; ++i) {
+		uint32_t t = r.members[i].info.token;
+		auto age = r.reportAgeMs.find(t);
+		if (!r.reports.count(t)) missing.push_back(label(i));
+		else if (age != r.reportAgeMs.end() && age->second > kStaleMs)
+			stale.push_back(label(i) + " " + std::to_string(age->second / 1000) + " s");
+	}
+	os << "\n  " CLR_BOLD "Direct paths:" CLR_RESET " "
+		<< (ok == r.pairs.size() ? CLR_GREEN : ok ? CLR_YELLOW : CLR_RED)
+		<< ok << " of " << r.pairs.size() << " pairs" CLR_RESET "\n";
+	if (!missing.empty())
+		os << CLR_YELLOW "  No results yet from " << joinList(missing)
+			<< "; those pairs show only the other side." CLR_RESET "\n";
+	if (!stale.empty())
+		os << CLR_YELLOW "  Older results: " << joinList(stale) << " old." CLR_RESET "\n";
+	os << "\n";
 }
 
 void writeGroupJson(JsonWriter& j, const GroupReport& r) {

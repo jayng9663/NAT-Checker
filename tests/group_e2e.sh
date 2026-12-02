@@ -2,16 +2,17 @@
 # End-to-end test of `nat_check group` on this host, in both modes:
 #   1. with an introduction server (`nat_check serve` on 127.0.0.1)
 #   2. without one (the host coordinates, joiners use its NC1- group code)
-# Three members each time; the host presses Enter once both others joined.
-# Every member must report every pair connected. Needs internet access (STUN).
+# Three members each time, all staying for a fixed time (--duration); the
+# host's last status must show every pair connected and measured.
+# Needs internet access (STUN).
 #
 #   tests/group_e2e.sh build/nat_check [extra group options...]
 set -euo pipefail
 
 BIN=$(realpath "$1"); shift
 OUT=$(mktemp -d)
-trap 'exec 3>&- 2>/dev/null || true; kill $(jobs -p) 2>/dev/null || true; rm -rf "$OUT"' EXIT
-OPTS=(--no-detect --pings 10 --punch-time 20 --no-color "$@")
+trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$OUT"' EXIT
+OPTS=(--no-detect --punch-time 10 --no-color "$@")
 
 waitfor() { # file pattern
 	for _ in $(seq 300); do
@@ -22,37 +23,30 @@ waitfor() { # file pattern
 }
 
 check() { # mode-name
-	local rc=0
-	for f in "$OUT"/*.json; do
-		if ! grep -q '"allConnected": true' "$f"; then
-			echo "$1: $(basename "$f") did not connect every pair" >&2
-			cat "$f" "${f%.json}.err" >&2
-			rc=1
-		fi
-	done
-	[ "$rc" = 0 ] && echo "$1: all members connected every pair"
-	rm -f "$OUT"/*.json "$OUT"/*.err "$OUT"/host.in
-	return $rc
+	local f="$OUT/host.json"
+	if ! grep -q '"allConnected": true' "$f" || ! grep -q '"rttAbMs": [0-9]' "$f" \
+		|| [ "$(grep -c '"label"' "$f")" != 3 ]; then
+		echo "$1: the host did not see three members with every pair connected" >&2
+		cat "$OUT"/*.json "$OUT"/*.err >&2
+		return 1
+	fi
+	echo "$1: three members, every pair connected and measured"
+	rm -f "$OUT"/*.json "$OUT"/*.err
 }
 
 run() { # mode-name, then the host's extra args; joiners get JOIN_ARGS
-	mkfifo "$OUT/host.in"
-	"$BIN" group "${OPTS[@]}" --json -n host "${@:2}" \
-		< "$OUT/host.in" > "$OUT/host.json" 2> "$OUT/host.err" &
+	"$BIN" group "${OPTS[@]}" --json --duration 20 -n host "${@:2}" \
+		< /dev/null > "$OUT/host.json" 2> "$OUT/host.err" &
 	local hpid=$!
-	exec 3> "$OUT/host.in"
 	waitfor "$OUT/host.err" "$CODE_PATTERN"
 	local code
 	code=$(grep -o -- "$CODE_GREP" "$OUT/host.err" | head -1 | awk '{print $NF}')
 	local pids=()
 	for n in b c; do
-		"$BIN" group "${OPTS[@]}" --json -n "$n" "${JOIN_ARGS[@]}" --join "$code" \
+		"$BIN" group "${OPTS[@]}" --json --duration 25 -n "$n" "${JOIN_ARGS[@]}" --join "$code" \
 			< /dev/null > "$OUT/$n.json" 2> "$OUT/$n.err" &
 		pids+=($!)
 	done
-	waitfor "$OUT/host.err" "\[3/8\]"
-	echo >&3
-	exec 3>&-
 	wait "$hpid" || true
 	for p in "${pids[@]}"; do wait "$p" || true; done
 	check "$1"

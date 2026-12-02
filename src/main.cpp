@@ -76,7 +76,6 @@ struct Args {
 	bool                     verbose     = false;
 	bool                     json        = false;
 	bool                     hideIp      = false;
-	bool                     noChat      = false;
 	ColorMode                color       = ColorMode::Auto;
 	bool                     help        = false;
 	bool                     version     = false;
@@ -143,7 +142,7 @@ Args parseArgs(int argc, char** argv) {
 		else if (arg == "-j" || arg == "--join")       { only(G); a.group.join = need(); }
 		else if (arg == "-S" || arg == "--server-addr"){ only(G); a.group.serverAddr = need(); }
 		else if (arg == "-n" || arg == "--name")       { only(G); a.group.name = need(); }
-		else if (arg == "--no-chat")                   { only(G); a.noChat = true; }
+		else if (arg == "--duration")                  { only(G); a.group.durationSecs = parseInt(arg, need(), 1, 86400); }
 		else
 			throw UsageError("unknown option: " + arg);
 	}
@@ -259,14 +258,7 @@ int runGroupMode(Args& args) {
 	if (args.verbose) opt.peer.log = opt.peer.ui;
 
 	if (!args.json) printBanner();
-	*opt.peer.ui << CLR_BOLD "  Group test" CLR_RESET " — every pair among up to "
-		<< kMaxGroup << " networks\n\n";
-
-	// Chat after the results, when a person is typing (not with --json).
-	opt.chat = !args.noChat && !args.json && isatty(STDIN_FILENO);
-	bool printed = false;
-	if (!args.json)
-		opt.onResult = [&](const GroupReport& r) { printGroupReport(r); printed = true; };
+	*opt.peer.ui << CLR_BOLD "  Group chat" CLR_RESET " — and a live test of every direct path\n\n";
 
 	GroupReport rep;
 	std::string error;
@@ -287,7 +279,7 @@ int runGroupMode(Args& args) {
 	} else if (!error.empty()) {
 		std::cerr << CLR_RED "\nError: " << error << CLR_RESET "\n";
 	}
-	if (!error.empty() && !printed) return kExitError;
+	if (!error.empty()) return kExitError;
 	return groupAllConnected(rep) ? 0 : kExitNoP2P;
 }
 

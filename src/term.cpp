@@ -11,6 +11,9 @@
 
 namespace {
 
+bool gColor[3] = {true, true, true}; // by file descriptor
+bool gHide = false;
+
 // Forwards characters to `out`, dropping CSI escape sequences (ESC '[' ... final).
 class AnsiStripBuf : public std::streambuf {
 public:
@@ -138,7 +141,26 @@ std::string maskIps(const std::string& text) {
 	return s;
 }
 
+std::string forTerminal(const std::string& text, int fd) {
+	std::string s;
+	if (fd >= 0 && fd < 3 && !gColor[fd]) {
+		// Drop SGR sequences (ESC [ ... m); keep cursor movement and erasing.
+		for (size_t i = 0; i < text.size(); ++i) {
+			if (text[i] == '\033' && i + 1 < text.size() && text[i + 1] == '[') {
+				size_t j = i + 2;
+				while (j < text.size() && !(text[j] >= 0x40 && text[j] <= 0x7e)) ++j;
+				if (j < text.size() && text[j] == 'm') { i = j; continue; }
+			}
+			s += text[i];
+		}
+	} else {
+		s = text;
+	}
+	return gHide ? maskIps(s) : s;
+}
+
 void hideIps() {
+	gHide = true;
 	// Leaked on purpose, like the color filter.
 	std::cout.rdbuf(new HideIpBuf(std::cout.rdbuf()));
 	std::cerr.rdbuf(new HideIpBuf(std::cerr.rdbuf()));
@@ -148,6 +170,6 @@ void setupColor(ColorMode mode) {
 	if (mode == ColorMode::Always) return;
 	const char* nc = std::getenv("NO_COLOR");
 	bool noColorEnv = nc && *nc;
-	if (mode == ColorMode::Never || noColorEnv || !isatty(STDOUT_FILENO)) strip(std::cout);
-	if (mode == ColorMode::Never || noColorEnv || !isatty(STDERR_FILENO)) strip(std::cerr);
+	if (mode == ColorMode::Never || noColorEnv || !isatty(STDOUT_FILENO)) { strip(std::cout); gColor[1] = false; }
+	if (mode == ColorMode::Never || noColorEnv || !isatty(STDERR_FILENO)) { strip(std::cerr); gColor[2] = false; }
 }
