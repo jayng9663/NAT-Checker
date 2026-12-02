@@ -21,10 +21,33 @@ jobs:
       - name: Build
         run: cmake --build build -j
 
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+
       - name: Smoke test
         run: |
           ./build/nat_check --version
           ./build/nat_check --help
+
+  sanitizers:
+    name: Unit tests (ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y cmake g++
+
+      - name: Configure
+        run: >
+          cmake -S . -B build-san -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"
+
+      - name: Build
+        run: cmake --build build-san -j
+
+      - name: Unit tests
+        run: ctest --test-dir build-san --output-on-failure
 
   build-static:
     name: Static (musl) build

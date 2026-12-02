@@ -109,6 +109,11 @@ StunResponse parseResponse(const uint8_t* buf, ssize_t len, const uint8_t* expec
 	std::memcpy(&bodyLen, buf + 2, 2);
 	bodyLen = ntohs(bodyLen);
 
+	// Never trust the header's length over the datagram's: a truncated or
+	// hostile packet would otherwise make the loop below read past `buf`.
+	// STUN bodies are always a multiple of 4 bytes (RFC 5389 §6).
+	if (static_cast<size_t>(len) < 20u + bodyLen || (bodyLen & 3) != 0) return resp;
+
 	const uint8_t* ptr = buf + 20;
 	const uint8_t* end = buf + 20 + bodyLen;
 

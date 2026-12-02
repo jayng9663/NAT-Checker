@@ -30,27 +30,41 @@ if(NOT NATCHECK_VERSION)
 endif()
 message(STATUS "nat_check version: ${NATCHECK_VERSION}")
 
-# --- Target ----------------------------------------------------------------
-add_executable(nat_check
-	src/main.cpp
+# --- Targets ---------------------------------------------------------------
+# Everything except main.cpp lives in a static library so the unit tests can
+# link the same code the binary uses.
+add_library(natcheck_core STATIC
 	src/output.cpp
 	src/nat_detector.cpp
 	src/udp_socket.cpp
 	src/stun.cpp
 	src/crc32.cpp)
-
-target_compile_features(nat_check PRIVATE cxx_std_17)
-
-target_compile_definitions(nat_check PRIVATE
+target_include_directories(natcheck_core PUBLIC src)
+target_compile_features(natcheck_core PUBLIC cxx_std_17)
+target_compile_definitions(natcheck_core PUBLIC
 	NATCHECK_VERSION="${NATCHECK_VERSION}")
+target_compile_options(natcheck_core PUBLIC -Wall -Wextra)
 
-target_compile_options(nat_check PRIVATE
-	-Wall -Wextra)
+add_executable(nat_check src/main.cpp)
+target_link_libraries(nat_check PRIVATE natcheck_core)
 
 if(NATCHECK_STATIC)
 	# Fully static binary so releases run on any Linux distro regardless of
 	# its glibc/libstdc++ version.
 	target_link_options(nat_check PRIVATE -static -static-libgcc -static-libstdc++)
+endif()
+
+# --- Tests -----------------------------------------------------------------
+# Offline unit tests (no network): `ctest --test-dir build`.
+option(NATCHECK_BUILD_TESTS "Build the unit tests" ON)
+if(NATCHECK_BUILD_TESTS)
+	enable_testing()
+	add_executable(nat_check_tests
+		tests/test_main.cpp
+		tests/test_crc32.cpp
+		tests/test_stun.cpp)
+	target_link_libraries(nat_check_tests PRIVATE natcheck_core)
+	add_test(NAME unit COMMAND nat_check_tests)
 endif()
 
 # --- Install ---------------------------------------------------------------

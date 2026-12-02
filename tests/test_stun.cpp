@@ -1,0 +1,116 @@
+#include "test.hpp"
+
+#include "stun.hpp"
+
+#include <cstring>
+#include <random>
+#include <vector>
+
+namespace {
+
+// RFC 5769 §2.1 — sample request (SOFTWARE, PRIORITY, ICE-CONTROLLED, USERNAME,
+// MESSAGE-INTEGRITY, FINGERPRINT).
+const std::vector<uint8_t> kRfc5769Request = {
+	0x00,0x01,0x00,0x58, 0x21,0x12,0xa4,0x42,
+	0xb7,0xe7,0xa7,0x01, 0xbc,0x34,0xd6,0x86, 0xfa,0x87,0xdf,0xae,
+	0x80,0x22,0x00,0x10, 0x53,0x54,0x55,0x4e, 0x20,0x74,0x65,0x73,
+	0x74,0x20,0x63,0x6c, 0x69,0x65,0x6e,0x74,
+	0x00,0x24,0x00,0x04, 0x6e,0x00,0x01,0xff,
+	0x80,0x29,0x00,0x08, 0x93,0x2f,0xf9,0xb1, 0x51,0x26,0x3b,0x36,
+	0x00,0x06,0x00,0x09, 0x65,0x76,0x74,0x6a, 0x3a,0x68,0x36,0x76,
+	0x59,0x20,0x20,0x20,
+	0x00,0x08,0x00,0x14, 0x9a,0xea,0xa7,0x0c, 0xbf,0xd8,0xcb,0x56,
+	0x78,0x1e,0xf2,0xb5, 0xb2,0xd3,0xf2,0x49, 0xc1,0xb5,0x71,0xa2,
+	0x80,0x28,0x00,0x04, 0xe5,0x7a,0x3b,0xcf,
+};
+
+// RFC 5769 §2.2 — sample IPv4 response: XOR-MAPPED-ADDRESS 192.0.2.1:32853.
+const std::vector<uint8_t> kRfc5769ResponseV4 = {
+	0x01,0x01,0x00,0x3c, 0x21,0x12,0xa4,0x42,
+	0xb7,0xe7,0xa7,0x01, 0xbc,0x34,0xd6,0x86, 0xfa,0x87,0xdf,0xae,
+	0x80,0x22,0x00,0x0b, 0x74,0x65,0x73,0x74, 0x20,0x76,0x65,0x63,
+	0x74,0x6f,0x72,0x20,
+	0x00,0x20,0x00,0x08, 0x00,0x01,0xa1,0x47, 0xe1,0x12,0xa6,0x43,
+	0x00,0x08,0x00,0x14, 0x2b,0x91,0xf5,0x99, 0xfd,0x9e,0x90,0xc3,
+	0x8c,0x74,0x89,0xf9, 0x2a,0xf9,0xba,0x53, 0xf0,0x6b,0xe7,0xd7,
+	0x80,0x28,0x00,0x04, 0xc0,0x7d,0x4c,0x96,
+};
+
+const uint8_t kTxId[12] = {0xb7,0xe7,0xa7,0x01,0xbc,0x34,0xd6,0x86,0xfa,0x87,0xdf,0xae};
+
+} // namespace
+
+TEST(stun_rfc5769_ipv4_response) {
+	StunResponse r = parseResponse(kRfc5769ResponseV4.data(),
+			static_cast<ssize_t>(kRfc5769ResponseV4.size()), kTxId);
+	CHECK(r.received);
+	CHECK(r.mappedAddress.valid);
+	CHECK_EQ(r.mappedAddress.ip, std::string("192.0.2.1"));
+	CHECK_EQ(r.mappedAddress.port, 32853);
+	CHECK_EQ(r.software, std::string("test vector"));
+	CHECK(r.fingerprintOk);
+}
+
+TEST(stun_rejects_wrong_txid) {
+	uint8_t other[12] = {};
+	StunResponse r = parseResponse(kRfc5769ResponseV4.data(),
+			static_cast<ssize_t>(kRfc5769ResponseV4.size()), other);
+	CHECK(!r.received);
+}
+
+TEST(stun_rejects_request_type) {
+	// A Binding *request* is not a response.
+	StunResponse r = parseResponse(kRfc5769Request.data(),
+			static_cast<ssize_t>(kRfc5769Request.size()), kTxId);
+	CHECK(!r.received);
+}
+
+TEST(stun_fingerprint_detects_corruption) {
+	auto buf = kRfc5769ResponseV4;
+	buf[30] ^= 0x01; // flip a bit inside SOFTWARE
+	StunResponse r = parseResponse(buf.data(), static_cast<ssize_t>(buf.size()), kTxId);
+	CHECK(r.received);
+	CHECK(!r.fingerprintOk);
+}
+
+TEST(stun_builder_layout) {
+	uint8_t tx[12];
+	for (int i = 0; i < 12; ++i) tx[i] = static_cast<uint8_t>(i);
+	StunMessage m(STUN_BINDING_REQUEST, tx);
+	m.addChangeRequest(CHANGE_IP | CHANGE_PORT);
+	m.addFingerprint();
+
+	const auto& d = m.data;
+	CHECK_EQ(d.size(), 20u + 8u + 8u);
+	CHECK_EQ(d[0], 0x00); CHECK_EQ(d[1], 0x01);           // Binding Request
+	CHECK_EQ((d[2] << 8) | d[3], 16);                     // body length
+	CHECK_EQ(d[4], 0x21); CHECK_EQ(d[7], 0x42);           // magic cookie
+	CHECK(std::memcmp(d.data() + 8, tx, 12) == 0);
+	CHECK_EQ((d[20] << 8) | d[21], STUN_ATTR_CHANGE_REQUEST);
+	CHECK_EQ(d[27], 0x06);                                // change IP + port
+	CHECK_EQ((d[28] << 8) | d[29], STUN_ATTR_FINGERPRINT);
+}
+
+TEST(stun_txid_is_random) {
+	uint8_t a[12], b[12];
+	makeTxId(a);
+	makeTxId(b);
+	CHECK(std::memcmp(a, b, 12) != 0);
+}
+
+// Feed truncated and random garbage through the parser; it must never read
+// out of bounds (run under ASan/UBSan in CI to make this meaningful).
+TEST(stun_parser_survives_garbage) {
+	for (size_t n = 0; n <= kRfc5769ResponseV4.size(); ++n) {
+		std::vector<uint8_t> cut(kRfc5769ResponseV4.begin(), kRfc5769ResponseV4.begin() + n);
+		parseResponse(cut.data(), static_cast<ssize_t>(cut.size()), kTxId);
+	}
+	std::mt19937 rng(1234);
+	for (int i = 0; i < 2000; ++i) {
+		std::vector<uint8_t> buf = kRfc5769ResponseV4;
+		for (int k = 0; k < 4; ++k)
+			buf[rng() % buf.size()] = static_cast<uint8_t>(rng());
+		parseResponse(buf.data(), static_cast<ssize_t>(buf.size()), kTxId);
+	}
+	CHECK(true);
+}
