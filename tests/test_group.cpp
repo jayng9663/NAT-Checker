@@ -240,6 +240,24 @@ TEST(group_pairs_and_relay_hint) {
 	CHECK(p[2].connected());
 	CHECK_EQ(p[2].via, -1);
 
+	// Several members could relay: the one with the lowest total RTT does.
+	{
+		std::vector<GroupMember> m4 = m;
+		m4.push_back(member(4, "192.0.2.4", "d"));
+		std::map<uint32_t, MemberReport> r4 = rep;
+		r4[4].member = 4;
+		r4[4].links  = {link(1, true, true, 10, 10, 10, 5000), link(3, true, true, 10, 10, 10, 5000)};
+		r4[1].links.push_back(link(4, true, true, 10, 10, 10, 5000));
+		r4[3].links.push_back(link(4, true, true, 10, 10, 10, 5000));
+		auto q = analyzePairs(m4, r4);
+		CHECK(!q[1].connected());
+		CHECK_EQ(q[1].via, 3);      // d: 5 + 5 ms, not b: 61 + 20.5 ms
+		r4[4].links[1].inbound = false;
+		r4[3].links.back().outbound = false;
+		q = analyzePairs(m4, r4);
+		CHECK_EQ(q[1].via, 1);      // d lost its link to c: back to b
+	}
+
 	// A missing report: c's view is gone, b's view still shows the path.
 	rep.erase(3);
 	p = analyzePairs(m, rep);

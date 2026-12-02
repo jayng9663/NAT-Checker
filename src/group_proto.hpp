@@ -123,13 +123,18 @@ struct PairResult {
 	// Round trips, -1 when not measured: a's pings to b, b's pings to a.
 	int64_t    rttAbUs = -1, rttBaUs = -1, jitterUs = -1;
 	int        lossAbPct = -1, lossBaPct = -1; // one way, recent pings; -1 when unknown
-	int        via = -1;               // member both can reach, when they can't directly
+	int        via = -1;               // when they can't reach each other directly: the
+	                                   // member both reach with the lowest total RTT
 	bool       missingReport = false;  // a's or b's report never arrived
 
 	bool connected() const { return aToB && bToA; }
 };
 
 int lossPct(uint32_t sent, uint32_t got);
+
+// A working link without a round trip yet counts as this slow when choosing
+// a relay, so a measured link is preferred.
+constexpr int64_t kUnmeasuredRttUs = 1000000;
 
 // Combines every member's report into one result per pair.
 std::vector<PairResult> analyzePairs(const std::vector<GroupMember>& members,

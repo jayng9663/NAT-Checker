@@ -95,3 +95,6 @@ jobs:
 
       - name: Group chat and --hide-ip
         run: tests/group_chat_e2e.py build/nat_check
+
+      - name: Group chat relayed through another member
+        run: tests/group_relay_e2e.py build/nat_check

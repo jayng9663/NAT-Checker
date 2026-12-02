@@ -384,18 +384,27 @@ std::vector<PairResult> analyzePairs(const std::vector<GroupMember>& members,
 		}
 	}
 
-	// Pairs without a direct path: is there a member both of them reach?
-	auto both = [&](size_t x, size_t y) {
+	// Pairs without a direct path: the member both of them reach directly,
+	// with the lowest round trip over both links, carries their chat.
+	auto cost = [&](size_t x, size_t y) -> int64_t { // -1: no direct path
 		if (x > y) std::swap(x, y);
-		for (const auto& p : out)
-			if (p.a == x && p.b == y) return p.connected();
-		return false;
+		for (const auto& p : out) {
+			if (p.a != x || p.b != y) continue;
+			if (!p.connected()) return -1;
+			int64_t r = p.rttAbUs >= 0 && p.rttBaUs >= 0 ? (p.rttAbUs + p.rttBaUs) / 2
+			          : p.rttAbUs >= 0 ? p.rttAbUs : p.rttBaUs;
+			return r >= 0 ? r : kUnmeasuredRttUs;
+		}
+		return -1;
 	};
 	for (auto& p : out) {
 		if (p.connected()) continue;
+		int64_t best = -1;
 		for (size_t m = 0; m < n; ++m) {
 			if (m == p.a || m == p.b) continue;
-			if (both(p.a, m) && both(m, p.b)) { p.via = static_cast<int>(m); break; }
+			int64_t c1 = cost(p.a, m), c2 = cost(m, p.b);
+			if (c1 < 0 || c2 < 0) continue;
+			if (best < 0 || c1 + c2 < best) { best = c1 + c2; p.via = static_cast<int>(m); }
 		}
 	}
 	return out;

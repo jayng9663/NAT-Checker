@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cctype>
 #include <csignal>
+#include <cstdlib>
 #include <ctime>
 #include <deque>
 #include <iomanip>
@@ -224,7 +225,11 @@ private:
 
 	// chat
 	void onChatMsg(const GroupMsg& m, const StunAddress& from);
-	void sendMember(uint32_t token, GroupMsg m, bool direct);
+	void sendMember(uint32_t token, GroupMsg m, bool direct, bool preferCoord = false);
+	uint32_t relayFor(uint32_t token);            // member that carries our chat to it, or 0
+	void onMemberRelay(const GroupMsg& m, const StunAddress& from);
+	void onMemberReport(const GroupMsg& m, const StunAddress& from);
+	std::string routeText(uint32_t token);        // how chat reaches it, for /who
 	void onInput(const std::string& line);
 	void command(const std::string& cmd);
 	void tickChat(uint64_t now);
@@ -274,6 +279,20 @@ private:
 	uint32_t                 chatId_ = 0;
 	std::vector<Pending>     pending_;
 	std::set<std::pair<uint32_t, uint32_t>> seenChat_; // (from, id)
+
+	// For the end-to-end tests only: ignore every direct packet from the
+	// member with this name, as if a firewall dropped them.
+	std::string testDrop_ = std::getenv("NATCHECK_TEST_DROP") ? std::getenv("NATCHECK_TEST_DROP") : "";
+	bool testDropped(uint32_t token, const StunAddress& from) const {
+		if (testDrop_.empty() || token == coordToken_) return false;
+		auto it = links_.find(token);
+		if (it == links_.end() || it->second.peer.name != testDrop_) return false;
+		// Relayed by another member or the coordinator: not a direct packet.
+		if (coordAddr_.valid && from == coordAddr_) return false;
+		for (const auto& kv : links_)
+			if (kv.first != token && kv.second.up() && kv.second.addr == from) return false;
+		return true;
+	}
 
 	bool        quit_ = false;
 	bool        stdinOpen_ = true;
@@ -493,6 +512,24 @@ void Group::sendReport() {
 	m.have   = static_cast<uint8_t>(std::min<size_t>(rep_.reports.size(), 255));
 	m.report = rep_.reports[me_.info.token];
 	sendToCoord(m);
+	// Also straight to every member we reach directly, so relaying keeps
+	// working without a coordinator. (A host gets it as the coordinator.)
+	m.room = roomId_;
+	for (auto& kv : links_) {
+		if (!kv.second.up() || kv.first == coordToken_) continue;
+		m.from = me_.info.token;
+		m.to   = kv.first;
+		sock_.sendTo(encodeGroupMsg(m), kv.second.addr);
+	}
+}
+
+void Group::onMemberReport(const GroupMsg& m, const StunAddress& from) {
+	Link* l = link(m.from);
+	if (m.to != me_.info.token || !l || !l->inMembers || !(l->addr == from)) return;
+	if (m.report.member != m.from) return;
+	l->lastHeardMs = msNow();
+	rep_.reports[m.from] = m.report;
+	reportAt_[m.from]    = msNow();
 }
 
 GroupReport Group::status() {
@@ -620,8 +657,36 @@ void Group::tickLinks(uint64_t now) {
 
 // ── chat ────────────────────────────────────────────────────────────────────
 
-// Directly when there is a working link, else through the coordinator.
-void Group::sendMember(uint32_t token, GroupMsg m, bool direct) {
+// The member that should carry our chat to `token`: one we reach directly
+// that reaches it directly, with the lowest total round trip (the same
+// choice /status shows). 0 when there is none.
+uint32_t Group::relayFor(uint32_t token) {
+	const uint64_t now = msNow();
+	std::map<uint32_t, MemberReport> fresh;
+	for (const auto& kv : rep_.reports) {
+		auto at = reportAt_.find(kv.first);
+		if (at != reportAt_.end() && now - at->second <= kStaleMs) fresh[kv.first] = kv.second;
+	}
+	fresh[me_.info.token] = myReport();
+	size_t me = members_.size(), to = members_.size();
+	for (size_t i = 0; i < members_.size(); ++i) {
+		if (members_[i].info.token == me_.info.token) me = i;
+		if (members_[i].info.token == token) to = i;
+	}
+	if (me == members_.size() || to == members_.size()) return 0;
+	for (const auto& p : analyzePairs(members_, fresh)) {
+		if (!((p.a == me && p.b == to) || (p.a == to && p.b == me)) || p.via < 0) continue;
+		uint32_t via = members_[static_cast<size_t>(p.via)].info.token;
+		const Link* l = link(via);
+		return l && l->up() ? via : 0;
+	}
+	return 0;
+}
+
+// Directly when there is a working link; else through another member that
+// reaches both of us; else through the coordinator. `preferCoord` (later
+// retries) tries the coordinator before another member.
+void Group::sendMember(uint32_t token, GroupMsg m, bool direct, bool preferCoord) {
 	m.from = me_.info.token;
 	m.to   = token;
 	Link* l = link(token);
@@ -629,12 +694,42 @@ void Group::sendMember(uint32_t token, GroupMsg m, bool direct) {
 		sock_.sendTo(encodeGroupMsg(m), l->addr);
 		return;
 	}
-	if (!coordReachable()) return;
 	GroupMsg r;
 	r.type        = GroupType::Relay;
 	r.relayTarget = token;
 	r.relayData   = encodeGroupMsg(m);
-	sendToCoord(r);
+	const uint32_t via = relayFor(token);
+	if (via && !(preferCoord && coordReachable()) && via != coordToken_) {
+		r.from = me_.info.token;
+		r.to   = via;
+		r.room = roomId_;
+		sock_.sendTo(encodeGroupMsg(r), link(via)->addr);
+		return;
+	}
+	if (coordReachable()) sendToCoord(r);
+}
+
+// Another member asks us to pass a chat message on to a member it cannot
+// reach. Only whole chat messages from that member itself, to a member we
+// reach directly; never passed on a second time.
+void Group::onMemberRelay(const GroupMsg& m, const StunAddress& from) {
+	Link* src = link(m.from);
+	Link* dst = link(m.relayTarget);
+	if (m.to != me_.info.token || !src || !src->up() || !(src->addr == from)) return;
+	if (!dst || !dst->up() || m.relayTarget == m.from) return;
+	GroupMsg inner;
+	if (!decodeGroupMsg(m.relayData.data(), m.relayData.size(), inner)) return;
+	if (inner.type != GroupType::Chat && inner.type != GroupType::ChatAck &&
+		inner.type != GroupType::Bye) return;
+	if (inner.from != m.from || inner.to != m.relayTarget) return;
+	src->lastHeardMs = msNow();
+	sock_.sendTo(m.relayData, dst->addr);
+}
+
+std::string Group::routeText(uint32_t token) {
+	if (uint32_t via = relayFor(token)) return "chat via " + nameOf(via);
+	if (coordReachable()) return std::string("chat via the ") + (rep_.viaServer ? "server" : "host");
+	return "no route for chat";
 }
 
 void Group::onChatMsg(const GroupMsg& m, const StunAddress& from) {
@@ -695,7 +790,7 @@ void Group::tickChat(uint64_t now) {
 				c.type   = GroupType::Chat;
 				c.chatId = p.id;
 				c.text   = p.text;
-				sendMember(t, c, true);
+				sendMember(t, c, true, p.tries >= 3);
 			}
 			++p.tries;
 			p.nextMs = now + kChatRetryMs;
@@ -763,10 +858,10 @@ void Group::command(const std::string& line) {
 			if (gm.info.token == me_.info.token) {
 				state = CLR_CYAN "you" CLR_RESET;
 			} else if (const Link* l = link(gm.info.token)) {
-				int64_t rtt = l->rttAvgUs();
+				const int64_t rtt = l->rttAvgUs();
 				state = l->up() ? CLR_GREEN "direct" CLR_RESET + std::string(rtt >= 0 ? ", " + fmtMs(rtt) : "")
-					: l->down ? CLR_YELLOW "link lost" CLR_RESET
-					: l->failNoticed ? CLR_RED "no direct path" CLR_RESET
+					: l->down ? CLR_YELLOW "link lost" CLR_RESET ", " + routeText(gm.info.token)
+					: l->failNoticed ? CLR_RED "no direct path" CLR_RESET ", " + routeText(gm.info.token)
 					: CLR_BLUE "connecting..." CLR_RESET;
 			}
 			scr_.line("    " + pad(gm.name, 17) + pad(natLabel(gm.info), 24) + state);
@@ -787,11 +882,12 @@ void Group::onDatagram(const uint8_t* buf, ssize_t n, const StunAddress& from) {
 	if (n <= 0) return;
 	PeerMsg pm;
 	if (decodeMsg(buf, static_cast<size_t>(n), pm)) {
-		onPairMsg(pm, from);
+		if (!testDropped(pm.from, from)) onPairMsg(pm, from);
 		return;
 	}
 	GroupMsg gm;
 	if (!decodeGroupMsg(buf, static_cast<size_t>(n), gm)) return; // STUN etc.
+	if (testDropped(gm.from, from)) return;
 	switch (gm.type) {
 		case GroupType::Chat:
 		case GroupType::ChatAck:
@@ -808,6 +904,11 @@ void Group::onDatagram(const uint8_t* buf, ssize_t n, const StunAddress& from) {
 		case GroupType::Relay:
 			if (room_ && gm.to == me_.info.token) {
 				route(room_->onMessage(gm, from, msNow()));
+				return;
+			}
+			if (gm.type == GroupType::Relay) { onMemberRelay(gm, from); return; }
+			if (gm.type == GroupType::Report && gm.from != coordToken_) {
+				onMemberReport(gm, from);
 				return;
 			}
 			break;
@@ -930,8 +1031,8 @@ void Group::run() {
 	for (int i = 0; i < 2; ++i) {
 		GroupMsg bye;
 		bye.type = GroupType::Bye;
-		for (auto& kv : links_)
-			if (kv.second.up()) sendMember(kv.first, bye, true);
+		for (const auto& gm : members_)
+			if (gm.info.token != me_.info.token) sendMember(gm.info.token, bye, true);
 		if (!room_ && joined_) sendToCoord(bye);
 	}
 	scr_.clearInput();
@@ -1131,9 +1232,9 @@ void printGroupStatus(std::ostream& os, const GroupReport& r) {
 		} else {
 			os << CLR_RED "no path " CLR_RESET << "(predicted " << p2pVerdictName(p.prediction.verdict) << ")";
 		}
-		if (!p.connected() && p.via >= 0)
-			os << CLR_YELLOW "; both reach " << label(static_cast<size_t>(p.via))
-				<< ", which could relay for them" CLR_RESET;
+		if (!p.connected())
+			os << CLR_YELLOW "; chat via " << (p.via >= 0 ? label(static_cast<size_t>(p.via))
+				: r.viaServer ? std::string("the server") : std::string("the host")) << CLR_RESET;
 		os << "\n";
 	}
 
