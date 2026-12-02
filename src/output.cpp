@@ -122,20 +122,27 @@ void printUsage(const char* prog) {
 		<< "Options:\n"
 		<< "  -s, --server <host[:port]>  Extra STUN server, tried first (repeatable)\n"
 		<< "  -p, --port <port>           Port for --server entries without one (default 3478)\n"
+		<< "  -4, --ipv4                  Use IPv4 (default)\n"
+		<< "  -6, --ipv6                  Use IPv6\n"
 		<< "  -t, --timeout <ms>          Per-request timeout, 100-30000 (default 2000)\n"
 		<< "  -v, --verbose               Show every request and reply\n"
 		<< "      --no-color              Disable colors (also off when not a terminal\n"
 		<< "                              or when NO_COLOR is set)\n"
 		<< "  -h, --help                  Show this help\n"
 		<< "      --version               Show version and exit\n\n"
-		<< "Built-in servers (IPv4):\n"
-		<< "  Mapping (any RFC 5389 server):\n";
-	printPool(defaultServers(AF_INET).mapping);
-	std::cout << "  Filtering tests (only those advertising a second address are used):\n";
-	printPool(defaultServers(AF_INET).change);
+		<< "Built-in servers (only those advertising a second address are used for\n"
+		<< "the filtering tests):\n";
+	for (int fam : {AF_INET, AF_INET6}) {
+		const StunServerList& l = defaultServers(fam);
+		std::cout << "  " << (fam == AF_INET ? "IPv4" : "IPv6") << " mapping:\n";
+		printPool(l.mapping);
+		std::cout << "  " << (fam == AF_INET ? "IPv4" : "IPv6") << " filtering tests:\n";
+		printPool(l.change);
+	}
 	std::cout << "\nExamples:\n"
 		<< "  " << prog << "\n"
 		<< "  " << prog << " -v\n"
+		<< "  " << prog << " -6\n"
 		<< "  " << prog << " --server stun.example.com:3478\n\n"
 		<< "Exit status: 0 on success, 1 on error, 2 on bad usage.\n";
 }

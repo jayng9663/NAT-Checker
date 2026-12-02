@@ -113,8 +113,20 @@ const StunServerList& defaultServers(int family) {
 			{ "stun.voip.blackberry.com", 3478 },
 		},
 	};
-	static const StunServerList none;
-	return family == AF_INET ? v4 : none;
+	// Servers with AAAA records. Few public servers offer a second IPv6
+	// address, so filtering tests over IPv6 are often untested.
+	static const StunServerList v6 = {
+		{
+			{ "stun.l.google.com",   19302 },
+			{ "stun.cloudflare.com", 3478  },
+			{ "stun.nextcloud.com",  3478  },
+			{ "stun.antisip.com",    3478  },
+		},
+		{
+			{ "stun.antisip.com",    3478  },
+		},
+	};
+	return family == AF_INET6 ? v6 : v4;
 }
 
 namespace {
@@ -336,6 +348,13 @@ NatCheckResult checkNat(const DetectOptions& opt) {
 	UdpSocket sock(opt.family);
 	sock.bind(0);
 
+	// Without a route there is nothing to measure; "UDP Blocked" would mislead.
+	res.localAddr = localOutboundAddr(opt.family, sock.localPort());
+	if (!res.localAddr.valid)
+		throw std::runtime_error(std::string("no ") +
+			(opt.family == AF_INET6 ? "IPv6" : "IPv4") +
+			" route to the internet on this machine");
+
 	std::set<std::string> contacted; // every IP:port a packet was sent to
 	heading(opt.log, "Phase 1", "probing all STUN servers in parallel");
 	probeAll(sock, opt, res, contacted);
@@ -349,9 +368,8 @@ NatCheckResult checkNat(const DetectOptions& opt) {
 		return finish();
 	}
 	res.publicAddr = first->mappedAddr;
-	res.localAddr  = localOutboundAddr(opt.family, sock.localPort());
 
-	const bool noNat = res.localAddr.valid && res.localAddr.ip == res.publicAddr.ip;
+	const bool noNat = res.localAddr.ip == res.publicAddr.ip;
 
 	if (!noNat) {
 		heading(opt.log, "Phase 2", "comparing the mapped address seen by each server");

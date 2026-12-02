@@ -62,29 +62,29 @@ void makeTxId(uint8_t* txId) {
 
 // STUN Parser
 
-static StunAddress parseAddress(const uint8_t* buf, uint16_t len, bool xorMapped) {
-	StunAddress addr;
-	// MAPPED-ADDRESS family is IPv4 here: 1 byte reserved + 1 family + 2 port + 4 addr.
-	// Require all 8 bytes before dereferencing to avoid reading past the attribute.
-	if (len < 8) return addr;
-	uint8_t family = buf[1];
-	if (family != 0x01) return addr; // IPv4 only
+// Decode a (XOR-)MAPPED-ADDRESS style attribute value (RFC 5389 §15.1/15.2):
+//   1 byte reserved | 1 byte family (0x01 IPv4, 0x02 IPv6) | 2 bytes port |
+//   4 or 16 bytes address.
+// XOR-MAPPED-ADDRESS XORs the port with the top 16 bits of the magic cookie and
+// the address with the magic cookie (IPv4) or cookie || transaction ID (IPv6).
+// `header` is the start of the STUN message (bytes 4..19 hold cookie + txId).
+static StunAddress parseAddress(const uint8_t* attr, uint16_t len, bool xorMapped,
+		const uint8_t* header) {
+	if (len < 4) return {};
+	const uint8_t family = attr[1];
+	const size_t  alen   = family == 0x01 ? 4 : family == 0x02 ? 16 : 0;
+	if (alen == 0 || len < 4 + alen) return {};
 
-	uint16_t port;
-	uint32_t ip;
-	std::memcpy(&port, buf + 2, 2);
-	std::memcpy(&ip,   buf + 4, 4);
-
-	// ntohs BEFORE XOR: STUN_MAGIC_COOKIE>>16 is a host-order constant, so port
-	// must also be in host order before the XOR. Doing ntohs after produces
-	// wrong results on little-endian (x86).
-	port = ntohs(port);
+	uint16_t port = static_cast<uint16_t>((attr[2] << 8) | attr[3]);
+	uint8_t  ip[16];
+	std::memcpy(ip, attr + 4, alen);
 	if (xorMapped) {
 		port ^= static_cast<uint16_t>(STUN_MAGIC_COOKIE >> 16);
-		ip   ^= htonl(STUN_MAGIC_COOKIE);
+		for (size_t i = 0; i < alen; ++i) ip[i] ^= header[4 + i]; // cookie (+ txId)
 	}
-	char text[INET_ADDRSTRLEN] = {};
-	inet_ntop(AF_INET, &ip, text, sizeof(text));
+
+	char text[INET6_ADDRSTRLEN] = {};
+	inet_ntop(family == 0x01 ? AF_INET : AF_INET6, ip, text, sizeof(text));
 	return StunAddress(text, port);
 }
 
@@ -125,23 +125,23 @@ StunResponse parseResponse(const uint8_t* buf, ssize_t len, const uint8_t* expec
 
 		switch (attrType) {
 			case STUN_ATTR_MAPPED_ADDRESS:
-				resp.mappedAddress = parseAddress(ptr, attrLen, false);
+				resp.mappedAddress = parseAddress(ptr, attrLen, false, buf);
 				break;
 			case STUN_ATTR_XOR_MAPPED_ADDRESS:
-				resp.mappedAddress = parseAddress(ptr, attrLen, true);
+				resp.mappedAddress = parseAddress(ptr, attrLen, true, buf);
 				break;
 			case STUN_ATTR_CHANGED_ADDRESS:
-				resp.changedAddress = parseAddress(ptr, attrLen, false);
+				resp.changedAddress = parseAddress(ptr, attrLen, false, buf);
 				break;
 			case STUN_ATTR_SOURCE_ADDRESS:
-				resp.sourceAddress = parseAddress(ptr, attrLen, false);
+				resp.sourceAddress = parseAddress(ptr, attrLen, false, buf);
 				break;
 			// RFC 5780
 			case STUN_ATTR_RESPONSE_ORIGIN:
-				resp.responseOrigin = parseAddress(ptr, attrLen, false);
+				resp.responseOrigin = parseAddress(ptr, attrLen, false, buf);
 				break;
 			case STUN_ATTR_OTHER_ADDRESS:
-				resp.otherAddress = parseAddress(ptr, attrLen, false);
+				resp.otherAddress = parseAddress(ptr, attrLen, false, buf);
 				break;
 			// RFC 5389
 			case STUN_ATTR_SOFTWARE:

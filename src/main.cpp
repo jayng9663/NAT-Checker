@@ -74,6 +74,8 @@ Args parseArgs(int argc, char** argv) {
 		else if (arg == "--version")                   a.version = true;
 		else if (arg == "-v" || arg == "--verbose")    a.verbose = true;
 		else if (arg == "--no-color")                  a.color = ColorMode::Never;
+		else if (arg == "-4" || arg == "--ipv4")       a.detect.family = AF_INET;
+		else if (arg == "-6" || arg == "--ipv6")       a.detect.family = AF_INET6;
 		else if (arg == "-s" || arg == "--server")     a.serverSpecs.push_back(need());
 		else if (arg == "-p" || arg == "--port")
 			a.defaultPort = static_cast<uint16_t>(parseInt(arg, need(), 1, 65535));
@@ -116,6 +118,8 @@ int main(int argc, char** argv) {
 		<< " for filtering tests (see --help)\n";
 	for (const auto& s : args.detect.extraServers)
 		std::cout << CLR_BOLD "  Custom       : " CLR_RESET << s.host << ":" << s.port << "\n";
+	std::cout << CLR_BOLD "  IP version   : " CLR_RESET
+		<< (args.detect.family == AF_INET6 ? "IPv6" : "IPv4") << "\n";
 	std::cout << CLR_BOLD "  Timeout      : " CLR_RESET << args.detect.timing.timeoutMs << " ms\n";
 	std::cout << "\n  Running detection..." << std::endl;
 
