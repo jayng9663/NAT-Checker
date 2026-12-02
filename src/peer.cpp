@@ -1,6 +1,7 @@
 #include "peer.hpp"
 
 #include "colors.hpp"
+#include "group_proto.hpp"
 #include "json.hpp"
 #include "output.hpp"
 #include "udp_socket.hpp"
@@ -449,12 +450,6 @@ PeerReport runPeer(const PeerOptions& opt) {
 // ── Reporting ───────────────────────────────────────────────────────────────
 
 namespace {
-
-int lossPct(uint32_t sent, uint32_t got) {
-	if (sent == 0) return 0;
-	got = std::min(got, sent);
-	return static_cast<int>((100.0 * (sent - got)) / sent + 0.5);
-}
 
 const char* yesNo(bool b) { return b ? CLR_GREEN "works" CLR_RESET : CLR_RED "blocked" CLR_RESET; }
 
