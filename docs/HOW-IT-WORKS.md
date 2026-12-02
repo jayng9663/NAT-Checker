@@ -1059,7 +1059,7 @@ The two members still chat, through another member that reaches both or through 
 - **no such room**: a typo in the room code, or the room closed because everyone left. Open a new one.
 - **room full**: eight members already.
 - **other IP version**: everyone in a room has to use the same `-4` / `-6` as whoever opened it.
-- **Without a server**, a joiner that cannot reach a strict host prints its own code after about 8 seconds; the host pastes it into the chat.
+- **Without a server, with the host behind a strict NAT**: the host's NAT drops a joiner's first packets. If the joiner is still not in after about 8 seconds, it prints its own code; send that to the host, and once the host pastes it into the chat's input line and presses Enter, the host's NAT lets that joiner in.
 
 ---
 
