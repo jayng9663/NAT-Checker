@@ -13,6 +13,8 @@
 #include <vector>
 #include <sys/types.h>
 
+#include "address.hpp"
+
 // STUN message types (RFC 3489 / 5389)
 static constexpr uint16_t STUN_BINDING_REQUEST  = 0x0001;
 static constexpr uint16_t STUN_BINDING_RESPONSE = 0x0101;
@@ -36,24 +38,6 @@ static constexpr uint32_t STUN_MAGIC_COOKIE = 0x2112A442;
 // CHANGE_REQUEST flag bits (RFC 3489)
 static constexpr uint32_t CHANGE_IP   = 0x00000004;
 static constexpr uint32_t CHANGE_PORT = 0x00000002;
-
-// A resolved IPv4 address (host:port) carried in STUN attributes.
-struct StunAddress {
-	std::string ip;
-	uint16_t    port = 0;
-	bool        valid = false;
-
-	std::string str() const {
-		if (!valid) return "(none)";
-		return ip + ":" + std::to_string(port);
-	}
-	bool operator==(const StunAddress& o) const {
-		return ip == o.ip && port == o.port;
-	}
-	bool operator!=(const StunAddress& o) const {
-		return !(*this == o);
-	}
-};
 
 // Parsed contents of a STUN Binding Response.
 struct StunResponse {

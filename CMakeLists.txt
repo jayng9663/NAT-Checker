@@ -33,17 +33,23 @@ message(STATUS "nat_check version: ${NATCHECK_VERSION}")
 # --- Targets ---------------------------------------------------------------
 # Everything except main.cpp lives in a static library so the unit tests can
 # link the same code the binary uses.
+find_package(Threads REQUIRED) # parallel DNS lookups
+
 add_library(natcheck_core STATIC
-	src/output.cpp
+	src/address.cpp
+	src/crc32.cpp
 	src/nat_detector.cpp
-	src/udp_socket.cpp
+	src/output.cpp
 	src/stun.cpp
-	src/crc32.cpp)
+	src/stun_client.cpp
+	src/term.cpp
+	src/udp_socket.cpp)
 target_include_directories(natcheck_core PUBLIC src)
 target_compile_features(natcheck_core PUBLIC cxx_std_17)
 target_compile_definitions(natcheck_core PUBLIC
 	NATCHECK_VERSION="${NATCHECK_VERSION}")
 target_compile_options(natcheck_core PUBLIC -Wall -Wextra)
+target_link_libraries(natcheck_core PUBLIC Threads::Threads)
 
 add_executable(nat_check src/main.cpp)
 target_link_libraries(nat_check PRIVATE natcheck_core)
@@ -61,6 +67,7 @@ if(NATCHECK_BUILD_TESTS)
 	enable_testing()
 	add_executable(nat_check_tests
 		tests/test_main.cpp
+		tests/test_address.cpp
 		tests/test_crc32.cpp
 		tests/test_stun.cpp)
 	target_link_libraries(nat_check_tests PRIVATE natcheck_core)

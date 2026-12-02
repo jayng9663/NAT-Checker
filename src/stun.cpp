@@ -83,13 +83,9 @@ static StunAddress parseAddress(const uint8_t* buf, uint16_t len, bool xorMapped
 		port ^= static_cast<uint16_t>(STUN_MAGIC_COOKIE >> 16);
 		ip   ^= htonl(STUN_MAGIC_COOKIE);
 	}
-	struct in_addr ia;
-	ia.s_addr = ip;
-
-	addr.ip    = inet_ntoa(ia);
-	addr.port  = port;
-	addr.valid = true;
-	return addr;
+	char text[INET_ADDRSTRLEN] = {};
+	inet_ntop(AF_INET, &ip, text, sizeof(text));
+	return StunAddress(text, port);
 }
 
 StunResponse parseResponse(const uint8_t* buf, ssize_t len, const uint8_t* expectedTxId) {

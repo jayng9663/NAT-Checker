@@ -3,38 +3,55 @@
 #include "colors.hpp"
 #include "udp_socket.hpp"
 
+#include <algorithm>
 #include <chrono>
-#include <iostream>
+#include <ostream>
+#include <set>
+#include <stdexcept>
 #include <utility>
-
-#include <unistd.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
 
 // NAT type metadata
 
-const char* natTypeName(NatType t) {
-	switch (t) {
-		case NatType::UdpBlocked:           return "UDP Blocked";
-		case NatType::OpenInternet:         return "Open Internet";
-		case NatType::SymmetricUdpFirewall: return "Symmetric UDP Firewall";
-		case NatType::FullCone:             return "Full Cone NAT";
-		case NatType::RestrictedCone:       return "Restricted NAT";
-		case NatType::PortRestrictedCone:   return "Port Restricted NAT";
-		case NatType::Symmetric:            return "Symmetric NAT";
-		default:                            return "Unknown";
-	}
+namespace {
+struct NatTypeInfo {
+	NatType     type;
+	const char* id;
+	const char* name;
+};
+const NatTypeInfo kTypes[] = {
+	{NatType::Unknown,              "unknown",                "Unknown"},
+	{NatType::UdpBlocked,           "udp-blocked",            "UDP Blocked"},
+	{NatType::OpenInternet,         "open-internet",          "Open Internet"},
+	{NatType::SymmetricUdpFirewall, "symmetric-udp-firewall", "Symmetric UDP Firewall"},
+	{NatType::FullCone,             "full-cone",              "Full Cone NAT"},
+	{NatType::RestrictedCone,       "restricted",             "Restricted NAT"},
+	{NatType::PortRestrictedCone,   "port-restricted",        "Port Restricted NAT"},
+	{NatType::Symmetric,            "symmetric",              "Symmetric NAT"},
+};
+const NatTypeInfo& info(NatType t) {
+	for (const auto& i : kTypes)
+		if (i.type == t) return i;
+	return kTypes[0];
+}
+} // namespace
+
+const char* natTypeName(NatType t) { return info(t).name; }
+const char* natTypeId(NatType t)   { return info(t).id; }
+
+bool natTypeFromId(const std::string& id, NatType& out) {
+	for (const auto& i : kTypes)
+		if (id == i.id) { out = i.type; return true; }
+	return false;
 }
 
 const char* natTypeColor(NatType t) {
 	switch (t) {
-		case NatType::OpenInternet:         return CLR_GREEN;
+		case NatType::OpenInternet:
 		case NatType::FullCone:             return CLR_GREEN;
-		case NatType::SymmetricUdpFirewall: return CLR_YELLOW;
-		case NatType::RestrictedCone:       return CLR_YELLOW;
+		case NatType::SymmetricUdpFirewall:
+		case NatType::RestrictedCone:
 		case NatType::PortRestrictedCone:   return CLR_YELLOW;
-		case NatType::Symmetric:            return CLR_RED;
+		case NatType::Symmetric:
 		case NatType::UdpBlocked:           return CLR_RED;
 		default:                            return CLR_BLUE;
 	}
@@ -48,434 +65,355 @@ const char* natTypeDescription(NatType t) {
 			return "No NAT and no inbound filtering. Ideal for P2P and gaming.";
 		case NatType::SymmetricUdpFirewall:
 			return "Public IP, but a firewall only lets in replies from the\n"
-				"  address and port you sent to. P2P works with hole-punching.";
+				"               address and port you sent to. P2P works with hole-punching.";
 		case NatType::FullCone:
 			return "Once a port is mapped, any external host can reach it.\n"
-				"  Best NAT type. P2P works easily.";
+				"               Best NAT type. P2P works easily.";
 		case NatType::RestrictedCone:
 			return "External hosts can only send if you've contacted them first.\n"
-				"  Good for most P2P (with hole-punching).";
+				"               Good for most P2P (with hole-punching).";
 		case NatType::PortRestrictedCone:
 			return "Like Restricted NAT but also restricts by port.\n"
-				"  P2P possible with hole-punching in most cases.";
+				"               P2P possible with hole-punching in most cases.";
 		case NatType::Symmetric:
 			return "Each destination gets a different mapped IP/port.\n"
-				"  P2P with another Symmetric NAT is very difficult.";
+				"               P2P with another Symmetric NAT is very difficult.";
 		default:
 			return "NAT type could not be determined.";
 	}
 }
 
+const char* testOutcomeId(TestOutcome o) {
+	switch (o) {
+		case TestOutcome::Passed:   return "passed";
+		case TestOutcome::Failed:   return "failed";
+		case TestOutcome::Untested: return "untested";
+		default:                    return "not-run";
+	}
+}
+
 // Server pools
 
-const std::vector<StunServer>& mappingServerPool() {
-	static const std::vector<StunServer> pool = {
-		{ "stun.antisip.com",        3478  },
-		{ "stun.schlund.de",         3478  },
-		{ "stun.voipbuster.com",     3478  },
-		{ "stun.ekiga.net",          3478  },
-		{ "stun.l.google.com",       19302 }, // RFC 5389 only
-		{ "stun.cloudflare.com",     3478  }, // RFC 5389 only
+const StunServerList& defaultServers(int family) {
+	static const StunServerList v4 = {
+		{
+			{ "stun.l.google.com",       19302 }, // RFC 5389 only
+			{ "stun.cloudflare.com",     3478  }, // RFC 5389 only
+			{ "stun.antisip.com",        3478  },
+			{ "stun.schlund.de",         3478  },
+			{ "stun.voipbuster.com",     3478  },
+			{ "stun.ekiga.net",          3478  },
+		},
+		{
+			{ "stun.schlund.de",          3478 },
+			{ "stun.voipbuster.com",      3478 },
+			{ "stun.sipgate.net",         3478 },
+			{ "stun.ekiga.net",           3478 },
+			{ "stun.antisip.com",         3478 },
+			{ "stun.voip.blackberry.com", 3478 },
+		},
 	};
-	return pool;
+	static const StunServerList none;
+	return family == AF_INET ? v4 : none;
 }
-
-const std::vector<StunServer>& changeRequestServerPool() {
-	static const std::vector<StunServer> pool = {
-		{ "stun.schlund.de",          3478 },
-		{ "stun.voipbuster.com",      3478 },
-		{ "stun.sipgate.net",         3478 },
-		{ "stun.ekiga.net",           3478 },
-		{ "stun.antisip.com",         3478 },
-		{ "stun.voip.blackberry.com", 3478 },
-	};
-	return pool;
-}
-
-// STUN test runner
 
 namespace {
 
-struct TestConfig {
-	std::string label;        // hostname, for log output only
-	std::string serverIp;     // resolved IPv4 address the request is sent to
-	uint16_t    serverPort;
-	uint32_t    changeFlags;  // 0 = normal, CHANGE_IP, CHANGE_PORT, CHANGE_IP|CHANGE_PORT
-	int         timeoutMs;
-	int         retries;
-};
+using Clock = std::chrono::steady_clock;
 
-StunResponse runTest(UdpSocket& sock, const TestConfig& cfg, bool verbose) {
-	uint8_t txId[12];
-	makeTxId(txId);
+void heading(std::ostream* log, const char* title, const char* what) {
+	if (log) *log << "\n" CLR_BOLD << title << CLR_RESET " — " << what << "\n";
+}
 
-	StunMessage msg(STUN_BINDING_REQUEST, txId);
-	if (cfg.changeFlags)
-		msg.addChangeRequest(cfg.changeFlags);
-	msg.addFingerprint(); // RFC 5389 §15.5
+// Phase 1: every distinct server (by resolved IP:port) is probed once, all at
+// the same time. The response also tells us whether the server has a second
+// address for the CHANGE-REQUEST tests.
+void probeAll(UdpSocket& sock, const DetectOptions& opt, NatCheckResult& res,
+		std::set<std::string>& contacted) {
+	const StunServerList& pools = defaultServers(opt.family);
 
-	uint8_t recvBuf[2048];
+	std::vector<StunServer> cands = opt.extraServers;
+	auto add = [&](const StunServer& s) {
+		for (const auto& c : cands)
+			if (c.host == s.host && c.port == s.port) return;
+		cands.push_back(s);
+	};
+	for (const auto& s : pools.mapping) add(s);
+	for (const auto& s : pools.change)  add(s);
 
-	for (int attempt = 0; attempt < cfg.retries; ++attempt) {
-		if (verbose) {
-			std::cout << CLR_BLUE << "  → Sending to " << cfg.label
-				<< " (" << cfg.serverIp << ":" << cfg.serverPort << ")";
-			if (cfg.changeFlags & CHANGE_IP)   std::cout << " [change-IP]";
-			if (cfg.changeFlags & CHANGE_PORT) std::cout << " [change-port]";
-			std::cout << CLR_RESET << std::endl;
-		}
+	std::vector<std::string> hosts;
+	for (const auto& c : cands) hosts.push_back(c.host);
+	std::vector<std::string> ips = resolveHosts(hosts, opt.family);
 
-		if (!sock.send(msg.data, cfg.serverIp, cfg.serverPort)) {
-			if (verbose) std::cout << CLR_RED << "  ✗ Send failed\n" << CLR_RESET;
+	std::vector<StunTransaction> txs;
+	for (size_t i = 0; i < cands.size(); ++i) {
+		if (ips[i].empty()) {
+			if (opt.log)
+				*opt.log << CLR_YELLOW "  ✗ " << cands[i].host << " — DNS lookup failed\n" CLR_RESET;
 			continue;
 		}
-
-		std::string senderIp; uint16_t senderPort = 0;
-		ssize_t n = sock.recvfromWithTimeout(recvBuf, sizeof(recvBuf),
-				cfg.timeoutMs, senderIp, senderPort);
-		if (n > 0) {
-			StunResponse resp = parseResponse(recvBuf, n, txId);
-			if (resp.received) {
-				// Record actual UDP sender so callers can verify CHANGE_REQUEST honour
-				resp.senderAddr.ip    = senderIp;
-				resp.senderAddr.port  = senderPort;
-				resp.senderAddr.valid = true;
-				if (verbose) {
-					std::cout << CLR_GREEN << "  ✓ Response received" << CLR_RESET;
-					if (resp.mappedAddress.valid)
-						std::cout << " mapped=" << resp.mappedAddress.str();
-					if (resp.changedAddress.valid)
-						std::cout << " changed=" << resp.changedAddress.str();
-					if (resp.otherAddress.valid)
-						std::cout << " other=" << resp.otherAddress.str();
-					if (!resp.software.empty())
-						std::cout << CLR_YELLOW << " [" << resp.software << "]" << CLR_RESET;
-					std::cout << (resp.fingerprintOk ? CLR_GREEN " [FP✓]" CLR_RESET
-					                                 : "");
-					std::cout << " from=" << senderIp << ":" << senderPort << "\n";
-				}
-				return resp;
-			}
+		StunAddress dst(ips[i], cands[i].port);
+		if (!contacted.insert(dst.str()).second) {
+			if (opt.log)
+				*opt.log << CLR_BLUE "  ↷ " << cands[i].host << " → " << dst.str()
+					<< " (same address as an earlier server, skipped)\n" CLR_RESET;
+			continue;
 		}
-		if (verbose && n <= 0)
-			std::cout << CLR_YELLOW << "  ✗ Timeout (attempt " << (attempt+1) << ")\n" << CLR_RESET;
+		ServerProbe p;
+		p.server     = cands[i];
+		p.resolvedIp = ips[i];
+		res.probes.push_back(p);
+
+		StunTransaction t;
+		t.label  = cands[i].host;
+		t.server = dst;
+		txs.push_back(t);
 	}
 
-	return StunResponse{};
+	if (txs.empty())
+		throw std::runtime_error("could not resolve any STUN server — is DNS working?");
+
+	runTransactions(sock, txs, opt.timing, opt.log);
+
+	for (size_t i = 0; i < txs.size(); ++i) {
+		ServerProbe& p = res.probes[i];
+		const StunTransaction& t = txs[i];
+		p.reachable = t.answered && t.resp.mappedAddress.valid;
+		if (!p.reachable) continue;
+		p.mappedAddr = t.resp.mappedAddress;
+		p.latencyMs  = t.rttMs;
+		p.software   = t.resp.software;
+		if (t.resp.otherAddress.valid) {
+			p.altAddr = t.resp.otherAddress;
+			p.rfc5780 = true;
+		} else if (t.resp.changedAddress.valid) {
+			p.altAddr = t.resp.changedAddress;
+		}
+	}
 }
 
-// Probe a single STUN server (basic binding only) at an already-resolved IP.
-ServerProbe probeServer(UdpSocket& sock, const StunServer& srv,
-		const std::string& resolvedIp, bool verbose) {
-	ServerProbe p;
-	p.server     = srv;
-	p.resolvedIp = resolvedIp;
-
-	auto t0 = std::chrono::steady_clock::now();
-	StunResponse resp = runTest(sock,
-			{srv.host, resolvedIp, srv.port, 0, DEFAULT_TIMEOUT_MS, MAX_RETRIES}, verbose);
-	auto t1 = std::chrono::steady_clock::now();
-
-	p.reachable  = resp.received;
-	p.mappedAddr = resp.mappedAddress;
-	p.latencyMs  = static_cast<int>(
-			std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
-	return p;
-}
-
-// A server that advertises a second address (CHANGED-ADDRESS for RFC 3489,
-// OTHER-ADDRESS for RFC 5780) and can therefore answer CHANGE-REQUEST.
 struct ChangeServer {
-	std::string host;
-	std::string ip;   // resolved once; every test is sent to this exact address
-	uint16_t    port;
+	const ServerProbe* probe;
+	StunAddress        primary;
 };
 
-static constexpr int MAX_CHANGE_SERVERS = 3;
-static constexpr int CHANGE_REQ_RETRIES = 3;
+// Per-server state of one filtering test.
+enum class Reply { Honoured, Ignored, Timeout };
 
-std::vector<ChangeServer> findChangeServers(UdpSocket& sock,
-		const std::string& customHost, uint16_t customPort, bool useCustom, bool verbose) {
-	std::vector<StunServer> pool;
-	if (useCustom) pool.push_back({customHost, customPort});
-	for (const auto& s : changeRequestServerPool()) pool.push_back(s);
+struct FilterTest {
+	uint32_t                         flags;
+	const char*                      name;
+	std::vector<ChangeServer>        servers;
+	std::vector<Reply>               replies;
+};
 
-	if (verbose)
-		std::cout << CLR_CYAN "  Looking for servers that advertise a second address\n" CLR_RESET;
+// Where a reply to `flags` should come from if the server honours it.
+StunAddress expectedSource(const ChangeServer& s, uint32_t flags) {
+	if (flags & CHANGE_IP) return s.probe->altAddr;               // alt IP, alt port
+	return StunAddress(s.primary.ip, s.probe->altAddr.port);       // same IP, alt port
+}
 
-	std::vector<ChangeServer> ready;
-	for (const auto& s : pool) {
-		if (static_cast<int>(ready.size()) >= MAX_CHANGE_SERVERS) break;
+// Pick servers for a test. A server is unusable when we already sent a packet
+// to the address its reply would come from: our own NAT would then let that
+// reply in no matter how it filters, and the test would pass falsely.
+std::vector<ChangeServer> pickServers(const NatCheckResult& res, uint32_t flags,
+		const std::set<std::string>& contacted, std::ostream* log) {
+	static constexpr size_t kMax = 3;
+	std::set<std::string> contactedIps;
+	for (const auto& p : res.probes) contactedIps.insert(p.resolvedIp);
 
-		std::string ip = resolveHost(s.host);
-		if (ip.empty()) {
-			if (verbose)
-				std::cout << CLR_YELLOW "  ✗ " << s.host << " — DNS failed\n" CLR_RESET;
+	std::vector<ChangeServer> out;
+	for (const auto& p : res.probes) {
+		if (out.size() >= kMax) break;
+		if (!p.reachable || !p.altAddr.valid) continue;
+		ChangeServer cs{&p, StunAddress(p.resolvedIp, p.server.port)};
+		StunAddress src = expectedSource(cs, flags);
+		if (src.ip == cs.primary.ip && (flags & CHANGE_IP)) continue; // bogus alt
+		if (src.port == cs.primary.port && !(flags & CHANGE_IP)) continue;
+		bool tainted = (flags & CHANGE_IP) ? contactedIps.count(src.ip) > 0
+		                                    : contacted.count(src.str()) > 0;
+		if (tainted) {
+			if (log)
+				*log << CLR_YELLOW "  ↷ " << p.server.host << " — its alternate address "
+					<< src.str() << " was already contacted; not used for this test\n" CLR_RESET;
 			continue;
 		}
-
-		StunResponse r = runTest(sock, {s.host, ip, s.port, 0, DEFAULT_TIMEOUT_MS, 1}, verbose);
-		if (!r.received) continue; // silent timeout: try next
-
-		if (r.changedAddress.valid || r.otherAddress.valid) {
-			bool        rfc3489 = r.changedAddress.valid;
-			StunAddress alt     = rfc3489 ? r.changedAddress : r.otherAddress;
-			ready.push_back({s.host, ip, s.port});
-			if (verbose)
-				std::cout << CLR_GREEN "  ✓ Ready [" << ready.size() << "/" << MAX_CHANGE_SERVERS
-					<< "] " CLR_RESET << s.host << " " << ip << ":" << s.port
-					<< " (" << (rfc3489 ? "RFC 3489" : "RFC 5780") << " alt=" << alt.str() << ")\n";
-		} else if (verbose) {
-			std::cout << CLR_YELLOW "  ↷ " CLR_RESET << s.host
-				<< " — responded but no CHANGED_ADDRESS / OTHER_ADDRESS (RFC 5389-only, skipping)\n";
-		}
+		out.push_back(cs);
 	}
-
-	if (ready.empty() && verbose)
-		std::cout << CLR_YELLOW
-			<< "  ⚠ No RFC 3489 / RFC 5780 server with alternate-address reachable.\n"
-			<< "    Use --server <host> --port <port> to force a specific server.\n"
-			<< CLR_RESET;
-	return ready;
+	return out;
 }
 
-// Send CHANGE-REQUEST with `flags` to each ready server in turn. Returns true as
-// soon as a reply arrives from the changed address:
-//   CHANGE_IP set   → reply source IP differs from the IP the request went to
-//   CHANGE_PORT only → same IP, different port
-// Per server: a timeout moves on to the next server (the NAT or firewall
-// dropped the reply, or the server is down); a reply from the original address
-// means the server ignored the flags, so it is retried after 1 s, up to
-// CHANGE_REQ_RETRIES times.
-bool runChangeTest(UdpSocket& sock, const std::vector<ChangeServer>& ready,
-		uint32_t flags, const char* name, bool verbose) {
-	if (verbose)
-		std::cout << CLR_CYAN "\n  " << name << CLR_RESET
-			<< ((flags & CHANGE_IP) ? " — change IP+port\n" : " — change port only\n");
-
-	for (const auto& srv : ready) {
-		if (verbose)
-			std::cout << CLR_BLUE "  → Server: " CLR_RESET << srv.host
-				<< " (" << srv.ip << ":" << srv.port << ")\n";
-
-		bool timedOut = false;
-		for (int attempt = 0; attempt < CHANGE_REQ_RETRIES; ++attempt) {
-			if (attempt > 0 && verbose)
-				std::cout << CLR_YELLOW "  ↻ Retrying " << name << " (attempt "
-					<< (attempt + 1) << "/" << CHANGE_REQ_RETRIES << ")\n" CLR_RESET;
-
-			StunResponse r = runTest(sock,
-					{srv.host, srv.ip, srv.port, flags, DEFAULT_TIMEOUT_MS, MAX_RETRIES}, verbose);
-			if (!r.received) {
-				timedOut = true;
-				break;
-			}
-
-			bool honoured = (flags & CHANGE_IP)
-				? r.senderAddr.ip != srv.ip
-				: (r.senderAddr.ip == srv.ip && r.senderAddr.port != srv.port);
-			if (honoured) return true;
-
-			if (verbose)
-				std::cout << CLR_YELLOW << "  ⚠ Attempt " << (attempt + 1)
-					<< ": server replied from the same "
-					<< ((flags & CHANGE_IP) ? "IP" : "port")
-					<< " — CHANGE_REQUEST ignored\n" << CLR_RESET;
-			sleep(1);
+// Run Tests II and III together. Neither sends to a new address, so running
+// them at once cannot open a pinhole that affects the other.
+void runFilterTests(UdpSocket& sock, std::vector<FilterTest>& tests,
+		const DetectOptions& opt) {
+	std::vector<StunTransaction> txs;
+	for (const auto& t : tests)
+		for (const auto& s : t.servers) {
+			StunTransaction tx;
+			tx.label       = std::string(t.name) + " " + s.probe->server.host;
+			tx.server      = s.primary;
+			tx.changeFlags = t.flags;
+			txs.push_back(tx);
 		}
+	runTransactions(sock, txs, opt.timing, opt.log);
 
-		if (verbose)
-			std::cout << CLR_YELLOW "  ✗ " << srv.host
-				<< (timedOut ? " timed out on " : " ignored CHANGE_REQUEST on ")
-				<< name << " — trying next server\n" CLR_RESET;
+	size_t k = 0;
+	for (auto& t : tests) {
+		t.replies.clear();
+		for (const auto& s : t.servers) {
+			const StunTransaction& tx = txs[k++];
+			Reply r = Reply::Timeout;
+			if (tx.answered) {
+				const StunAddress& from = tx.resp.senderAddr;
+				bool honoured = (t.flags & CHANGE_IP)
+					? from.ip != s.primary.ip
+					: (from.ip == s.primary.ip && from.port != s.primary.port);
+				r = honoured ? Reply::Honoured : Reply::Ignored;
+				if (!honoured && opt.log)
+					*opt.log << CLR_YELLOW "  ⚠ " << s.probe->server.host
+						<< " replied from its primary address — it ignores CHANGE-REQUEST\n" CLR_RESET;
+			}
+			t.replies.push_back(r);
+		}
 	}
-	return false;
 }
 
-// Local outbound IP via a UDP connect() (no packet is sent).
-StunAddress localOutboundAddr(uint16_t localPort) {
-	StunAddress addr;
-	int tmpFd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (tmpFd < 0) return addr;
-	sockaddr_in remote{};
-	remote.sin_family      = AF_INET;
-	remote.sin_port        = htons(53);
-	remote.sin_addr.s_addr = inet_addr("8.8.8.8");
-	if (connect(tmpFd, reinterpret_cast<sockaddr*>(&remote), sizeof(remote)) == 0) {
-		sockaddr_in localSin{};
-		socklen_t   slen = sizeof(localSin);
-		if (getsockname(tmpFd, reinterpret_cast<sockaddr*>(&localSin), &slen) == 0) {
-			std::string ip = inet_ntoa(localSin.sin_addr);
-			if (ip != "0.0.0.0") {
-				addr.ip    = ip;
-				addr.port  = localPort;
-				addr.valid = true;
-			}
+// Turn the per-server replies into an outcome. A timeout only counts as
+// "filtered" if that server's changed address is proven alive, by sending it
+// a plain request afterwards (safe now: all filtering tests are done).
+std::vector<TestOutcome> conclude(UdpSocket& sock, const std::vector<FilterTest>& tests,
+		const DetectOptions& opt) {
+	std::vector<TestOutcome> out(tests.size(), TestOutcome::Untested);
+	std::vector<StunTransaction> verify;
+	std::vector<size_t> owner;
+	for (size_t i = 0; i < tests.size(); ++i) {
+		const FilterTest& t = tests[i];
+		if (std::find(t.replies.begin(), t.replies.end(), Reply::Honoured) != t.replies.end()) {
+			out[i] = TestOutcome::Passed;
+			continue;
+		}
+		for (size_t j = 0; j < t.servers.size(); ++j) {
+			if (t.replies[j] != Reply::Timeout) continue;
+			StunTransaction tx;
+			tx.label  = std::string("verify ") + t.servers[j].probe->server.host;
+			tx.server = expectedSource(t.servers[j], t.flags);
+			verify.push_back(tx);
+			owner.push_back(i);
 		}
 	}
-	close(tmpFd);
-	return addr;
+	if (verify.empty()) return out;
+
+	heading(opt.log, "Verify", "check that the changed addresses of timed-out servers are alive");
+	runTransactions(sock, verify, opt.timing, opt.log);
+	for (size_t k = 0; k < verify.size(); ++k)
+		if (verify[k].answered) out[owner[k]] = TestOutcome::Failed;
+	return out;
 }
 
 } // namespace
 
 // NAT Type Detection
-// Strategy:
-//   Phase 1 — Resolve each candidate server once, deduplicate by IP, and probe
-//             servers with DISTINCT destination IPs (a Symmetric NAT maps the
-//             same destination to the same port, so probing one IP twice proves
-//             nothing). Every later request goes to the IP resolved here.
-//   Open Internet / firewall — if the public IP equals the local IP, Test II
-//             tells an open host from a Symmetric UDP Firewall (RFC 3489 §10.1).
-//   Phase 2 — Cross-check mapped IP:PORT across distinct-IP servers:
-//               same IP:port on all  → Cone-type NAT
-//               different IP or port → Symmetric NAT
-//   Phase 3 — Cone sub-type via CHANGE-REQUEST (Tests II and III) with
-//             reply-source validation.
-NatCheckResult checkNat(const std::string& customHost, uint16_t customPort,
-		bool verbose, bool useCustom) {
-	NatCheckResult result;
-	auto t0 = std::chrono::steady_clock::now();
+//
+//   Phase 1 — Probe every built-in server once, in parallel, each at a single
+//             resolved address (deduplicated, so one destination is never
+//             counted twice).
+//   No NAT  — Mapped IP equals the local IP: Test II separates Open Internet
+//             from a Symmetric UDP Firewall (RFC 3489 §10.1).
+//   Phase 2 — Mapped IP:port differs between destinations → Symmetric NAT.
+//   Phase 3 — Filtering via CHANGE-REQUEST: Test II (change IP + port) and
+//             Test III (change port), run together.
+NatCheckResult checkNat(const DetectOptions& opt) {
+	NatCheckResult res;
+	res.family = opt.family;
+	const auto t0 = Clock::now();
+	auto finish = [&]() -> NatCheckResult& {
+		res.timeMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+			Clock::now() - t0).count());
+		return res;
+	};
 
-	UdpSocket sock;
-	sock.bindAny();
-	uint16_t localPort = sock.localPort();
+	UdpSocket sock(opt.family);
+	sock.bind(0);
 
-	// Phase 1: resolve candidates, deduplicate by IP, probe distinct servers
-	std::vector<StunServer> candidates;
-	if (useCustom) candidates.push_back({customHost, customPort});
-	for (const auto& s : mappingServerPool()) candidates.push_back(s);
+	std::set<std::string> contacted; // every IP:port a packet was sent to
+	heading(opt.log, "Phase 1", "probing all STUN servers in parallel");
+	probeAll(sock, opt, res, contacted);
 
-	if (verbose)
-		std::cout << "\n" CLR_BOLD "Phase 1" CLR_RESET " — Resolving & probing (need 2+ distinct IPs)\n";
+	const ServerProbe* first = nullptr;
+	for (const auto& p : res.probes)
+		if (p.reachable) { first = &p; break; }
+	if (!first) {
+		res.type = NatType::UdpBlocked;
+		res.filteringTested = true;
+		return finish();
+	}
+	res.publicAddr = first->mappedAddr;
+	res.localAddr  = localOutboundAddr(opt.family, sock.localPort());
 
-	int reachable = 0;
-	for (const auto& cand : candidates) {
-		if (reachable >= 4) break; // cap at 4 reachable probes
-		std::string ip = resolveHost(cand.host);
-		if (ip.empty()) {
-			if (verbose)
-				std::cout << CLR_YELLOW "  ✗ " << cand.host << " — DNS failed\n" CLR_RESET;
-			continue;
+	const bool noNat = res.localAddr.valid && res.localAddr.ip == res.publicAddr.ip;
+
+	if (!noNat) {
+		heading(opt.log, "Phase 2", "comparing the mapped address seen by each server");
+		bool same = true;
+		for (const auto& p : res.probes) {
+			if (!p.reachable) continue;
+			++res.distinctMappings;
+			if (opt.log)
+				*opt.log << "  " << p.server.host << " (" << p.resolvedIp << ") → "
+					<< p.mappedAddr.str() << (p.mappedAddr == res.publicAddr ? "" : CLR_RED "  ≠" CLR_RESET)
+					<< "\n";
+			if (p.mappedAddr != res.publicAddr) same = false;
 		}
-		bool duplicate = false;
-		for (const auto& p : result.probes)
-			if (p.resolvedIp == ip) { duplicate = true; break; }
-		if (duplicate) {
-			if (verbose)
-				std::cout << CLR_BLUE "  ↷ " << cand.host
-					<< " → " << ip << " (duplicate, skipped)\n" CLR_RESET;
-			continue;
+		if (res.distinctMappings < 2 && opt.log)
+			*opt.log << CLR_YELLOW "  ⚠ Only one server answered — Symmetric NAT cannot be ruled out\n" CLR_RESET;
+		if (!same) {
+			res.type = NatType::Symmetric;
+			res.filteringTested = true; // filtering does not change the verdict
+			return finish();
 		}
-		if (verbose)
-			std::cout << CLR_CYAN "  [" << cand.host << ":" << cand.port
-				<< " → " << ip << "]" CLR_RESET "\n";
-		ServerProbe p = probeServer(sock, cand, ip, verbose);
-		result.probes.push_back(p);
-		if (p.reachable) ++reachable;
+	} else if (opt.log) {
+		*opt.log << "\n" CLR_BOLD "No NAT" CLR_RESET " — public IP " << res.publicAddr.ip
+			<< " is a local address; testing inbound filtering\n";
 	}
 
-	if (reachable == 0) {
-		result.type = NatType::UdpBlocked;
-		result.filteringTested = true;
-		goto done;
-	}
-
-	for (const auto& p : result.probes) {
-		if (p.reachable && p.mappedAddr.valid) {
-			result.publicAddr = p.mappedAddr;
-			break;
-		}
-	}
-
-	result.localAddr = localOutboundAddr(localPort);
-
-	// No NAT (RFC 3489 §10.1): mapped IP equals the local IP. Test II then
-	// separates an open host from a Symmetric UDP Firewall.
-	if (result.localAddr.valid && result.publicAddr.valid &&
-		result.localAddr.ip == result.publicAddr.ip) {
-		if (verbose)
-			std::cout << "\n" CLR_BOLD "No NAT" CLR_RESET " — public IP is local; testing inbound filtering\n";
-		std::vector<ChangeServer> ready =
-			findChangeServers(sock, customHost, customPort, useCustom, verbose);
-		if (ready.empty()) {
-			result.type = NatType::SymmetricUdpFirewall; // most cautious, untested
-		} else {
-			result.filteringTested = true;
-			result.type = runChangeTest(sock, ready, CHANGE_IP | CHANGE_PORT, "Test II", verbose)
-				? NatType::OpenInternet
-				: NatType::SymmetricUdpFirewall;
-		}
-		goto done;
-	}
-
-	// Phase 2: cross-check mapped IP:PORT across distinct-IP servers.
-	if (verbose)
-		std::cout << "\n" CLR_BOLD "Phase 2" CLR_RESET " — Cross-checking mapped IP:port (distinct IPs only)\n";
-
-	{
-		StunAddress refAddr;
-		bool allSame = true;
-		int compared = 0;
-		for (const auto& p : result.probes) {
-			if (!p.reachable || !p.mappedAddr.valid) continue;
-			if (verbose)
-				std::cout << "  " << p.server.host << " (" << p.resolvedIp
-					<< ") → mapped " << p.mappedAddr.str() << "\n";
-
-			if (!refAddr.valid) {
-				refAddr = p.mappedAddr;
-			} else {
-				++compared;
-				if (p.mappedAddr != refAddr) {
-					allSame = false;
-					break;
-				}
-			}
+	heading(opt.log, "Phase 3", "filtering tests via CHANGE-REQUEST (RFC 3489 / RFC 5780)");
+	std::vector<FilterTest> tests;
+	tests.push_back({CHANGE_IP | CHANGE_PORT, "Test II", {}, {}});
+	if (!noNat) tests.push_back({CHANGE_PORT, "Test III", {}, {}});
+	for (auto& t : tests) t.servers = pickServers(res, t.flags, contacted, opt.log);
+	if (opt.log)
+		for (const auto& t : tests) {
+			*opt.log << "  " << t.name << " servers:";
+			if (t.servers.empty()) *opt.log << CLR_YELLOW " none usable" CLR_RESET;
+			for (const auto& s : t.servers)
+				*opt.log << " " << s.probe->server.host
+					<< (s.probe->rfc5780 ? " (RFC 5780)" : " (RFC 3489)");
+			*opt.log << "\n";
 		}
 
-		if (compared == 0 && verbose)
-			std::cout << CLR_YELLOW
-				<< "  ⚠ Only 1 distinct destination IP — Symmetric NAT detection unreliable\n"
-				<< CLR_RESET;
+	runFilterTests(sock, tests, opt);
+	std::vector<TestOutcome> oc = conclude(sock, tests, opt);
+	res.test2 = oc[0];
 
-		if (!allSame) {
-			result.type = NatType::Symmetric;
-			result.filteringTested = true; // filtering is irrelevant here
-			goto done;
-		}
+	if (noNat) {
+		res.type = res.test2 == TestOutcome::Passed ? NatType::OpenInternet
+		                                            : NatType::SymmetricUdpFirewall;
+		res.filteringTested = res.test2 != TestOutcome::Untested;
+		return finish();
 	}
 
-	// Phase 3: cone sub-type via CHANGE-REQUEST. Google/Cloudflare (RFC 5389)
-	// ignore CHANGE-REQUEST, so only servers that advertise a second address
-	// are used.
-	if (verbose)
-		std::cout << "\n" CLR_BOLD "Phase 3" CLR_RESET " — Cone-type refinement via RFC 3489 CHANGE_REQUEST / RFC 5780\n";
-
-	{
-		std::vector<ChangeServer> ready =
-			findChangeServers(sock, customHost, customPort, useCustom, verbose);
-		if (ready.empty()) {
-			result.type = NatType::PortRestrictedCone; // most cautious, untested
-			goto done;
-		}
-		result.filteringTested = true;
-
-		if (verbose)
-			std::cout << "  " CLR_BOLD << ready.size()
-				<< " server(s) (RFC 3489 / RFC 5780) available for Tests II/III\n" CLR_RESET;
-
-		if (runChangeTest(sock, ready, CHANGE_IP | CHANGE_PORT, "Test II", verbose))
-			result.type = NatType::FullCone;
-		else if (runChangeTest(sock, ready, CHANGE_PORT, "Test III", verbose))
-			result.type = NatType::RestrictedCone;
-		else
-			result.type = NatType::PortRestrictedCone;
+	res.test3 = oc[1];
+	if (res.test2 == TestOutcome::Passed) {
+		res.type = NatType::FullCone;
+		res.filteringTested = true;
+		res.test3 = TestOutcome::NotRun; // answered, but irrelevant
+	} else if (res.test3 == TestOutcome::Passed) {
+		res.type = NatType::RestrictedCone;
+		res.filteringTested = res.test2 == TestOutcome::Failed; // else maybe Full Cone
+	} else {
+		res.type = NatType::PortRestrictedCone;
+		res.filteringTested = res.test3 == TestOutcome::Failed;
 	}
-
-done:
-	auto t1 = std::chrono::steady_clock::now();
-	result.timeMs = static_cast<int>(
-		std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
-	return result;
+	return finish();
 }

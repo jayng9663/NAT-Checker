@@ -3,6 +3,7 @@
 #include "colors.hpp"
 
 #include <iomanip>
+#include <sys/socket.h>
 #include <iostream>
 
 #ifndef NATCHECK_VERSION
@@ -20,6 +21,15 @@ void printBanner() {
 	std::cout << CLR_BLUE "  v" NATCHECK_VERSION CLR_RESET "\n\n";
 }
 
+static const char* outcomeText(TestOutcome o) {
+	switch (o) {
+		case TestOutcome::Passed:   return CLR_GREEN "passed" CLR_RESET;
+		case TestOutcome::Failed:   return CLR_YELLOW "blocked" CLR_RESET;
+		case TestOutcome::Untested: return CLR_BLUE "untested" CLR_RESET;
+		default:                    return "not run";
+	}
+}
+
 void printResult(const NatCheckResult& r) {
 	std::cout << "\n";
 	std::cout << CLR_BOLD "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n" CLR_RESET;
@@ -31,12 +41,15 @@ void printResult(const NatCheckResult& r) {
 		if (p.reachable) {
 			std::cout << "  " CLR_GREEN "✓" CLR_RESET " "
 				<< std::left << std::setw(30) << tag
-				<< " mapped=" CLR_CYAN << p.mappedAddr.str() << CLR_RESET
-				<< "  " CLR_BLUE << p.latencyMs << "ms" CLR_RESET "\n";
+				<< " mapped=" CLR_CYAN << std::setw(22) << p.mappedAddr.str() << CLR_RESET
+				<< " " CLR_BLUE << std::right << std::setw(4) << p.latencyMs << "ms" CLR_RESET;
+			if (p.altAddr.valid)
+				std::cout << "  " << (p.rfc5780 ? "RFC 5780" : "RFC 3489");
+			std::cout << "\n";
 		} else {
 			std::cout << "  " CLR_RED "✗" CLR_RESET " "
 				<< std::left << std::setw(30) << tag
-				<< CLR_RED " unreachable" CLR_RESET "\n";
+				<< CLR_RED " no reply" CLR_RESET "\n";
 		}
 	}
 
@@ -53,6 +66,11 @@ void printResult(const NatCheckResult& r) {
 		std::cout << "  Public IP  : " CLR_CYAN << r.publicAddr.str() << CLR_RESET "\n";
 	if (r.localAddr.valid)
 		std::cout << "  Local IP   : " CLR_BLUE << r.localAddr.str() << CLR_RESET "\n";
+	if (r.test2 != TestOutcome::NotRun || r.test3 != TestOutcome::NotRun) {
+		std::cout << "  Filtering  : Test II " << outcomeText(r.test2);
+		if (r.test3 != TestOutcome::NotRun) std::cout << ", Test III " << outcomeText(r.test3);
+		std::cout << "\n";
+	}
 	std::cout << "  Time       : " CLR_BLUE << r.timeMs << " ms" CLR_RESET "\n";
 
 	std::cout << "\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n";
@@ -80,38 +98,44 @@ void printResult(const NatCheckResult& r) {
 			break;
 	}
 
-	// The cautious fallback results are guesses when filtering was not tested.
-	if (!r.filteringTested &&
-		(r.type == NatType::PortRestrictedCone || r.type == NatType::SymmetricUdpFirewall)) {
-		std::cout << "\n  " CLR_YELLOW "Note:" CLR_RESET
-			<< " Filtering was NOT tested: no STUN server that advertises a second\n"
-			<< "  address (RFC 3489 CHANGED-ADDRESS / RFC 5780 OTHER-ADDRESS) was reachable,\n"
-			<< "  so this is the most cautious result, not a measured one. Try another server:\n"
-			<< "    " CLR_CYAN "nat_check --server <host> --port <port>\n" CLR_RESET;
+	if (!r.filteringTested) {
+		std::cout << "\n  " CLR_YELLOW "Note:" CLR_RESET;
+		if (r.type == NatType::RestrictedCone)
+			std::cout << " Test II could not be verified, so this could also be Full Cone NAT.\n";
+		else
+			std::cout << " Filtering was NOT fully tested: no STUN server with a working second\n"
+				<< "  address (RFC 3489 CHANGED-ADDRESS / RFC 5780 OTHER-ADDRESS) was usable,\n"
+				<< "  so this is the most cautious result, not a measured one.\n";
+		std::cout << "  Try another server: " CLR_CYAN "nat_check --server <host>[:port]" CLR_RESET "\n";
 	}
 	std::cout << "\n";
 }
 
 static void printPool(const std::vector<StunServer>& pool) {
 	for (const auto& s : pool)
-		std::cout << "  " << s.host << ":" << s.port << "\n";
+		std::cout << "    " << s.host << ":" << s.port << "\n";
 }
 
 void printUsage(const char* prog) {
 	std::cout << "Usage: " << prog << " [OPTIONS]\n\n"
+		<< "Detect the NAT type of this network with STUN.\n\n"
 		<< "Options:\n"
-		<< "  -s, --server <host>  Custom STUN server (tried first, ahead of the defaults)\n"
-		<< "  -p, --port   <port>  Custom STUN server port (default: 3478)\n"
-		<< "  -v, --verbose        Show per-test details\n"
-		<< "  -h, --help           Show this help\n"
-		<< "      --version        Show version and exit\n\n"
-		<< "Mapping servers (Phase 1/2, in order):\n";
-	printPool(mappingServerPool());
-	std::cout << "\nCHANGE-REQUEST servers (Tests II/III, in order; only those that\n"
-		<< "advertise CHANGED-ADDRESS or OTHER-ADDRESS are used):\n";
-	printPool(changeRequestServerPool());
+		<< "  -s, --server <host[:port]>  Extra STUN server, tried first (repeatable)\n"
+		<< "  -p, --port <port>           Port for --server entries without one (default 3478)\n"
+		<< "  -t, --timeout <ms>          Per-request timeout, 100-30000 (default 2000)\n"
+		<< "  -v, --verbose               Show every request and reply\n"
+		<< "      --no-color              Disable colors (also off when not a terminal\n"
+		<< "                              or when NO_COLOR is set)\n"
+		<< "  -h, --help                  Show this help\n"
+		<< "      --version               Show version and exit\n\n"
+		<< "Built-in servers (IPv4):\n"
+		<< "  Mapping (any RFC 5389 server):\n";
+	printPool(defaultServers(AF_INET).mapping);
+	std::cout << "  Filtering tests (only those advertising a second address are used):\n";
+	printPool(defaultServers(AF_INET).change);
 	std::cout << "\nExamples:\n"
 		<< "  " << prog << "\n"
 		<< "  " << prog << " -v\n"
-		<< "  " << prog << " --server stun.example.com --port 3478\n\n";
+		<< "  " << prog << " --server stun.example.com:3478\n\n"
+		<< "Exit status: 0 on success, 1 on error, 2 on bad usage.\n";
 }
