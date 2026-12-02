@@ -1,5 +1,6 @@
 #include "peer_proto.hpp"
 
+#include "bytes.hpp"
 #include "crc32.hpp"
 
 #include <algorithm>
@@ -10,26 +11,6 @@
 #include <arpa/inet.h>
 
 namespace {
-
-// ── byte helpers ────────────────────────────────────────────────────────────
-
-void put8(std::vector<uint8_t>& b, uint8_t v) { b.push_back(v); }
-void put16(std::vector<uint8_t>& b, uint16_t v) { b.push_back(v >> 8); b.push_back(v & 0xff); }
-void put32(std::vector<uint8_t>& b, uint32_t v) { put16(b, v >> 16); put16(b, v & 0xffff); }
-void put64(std::vector<uint8_t>& b, uint64_t v) { put32(b, v >> 32); put32(b, v & 0xffffffffu); }
-
-struct Reader {
-	const uint8_t* p;
-	size_t         left;
-	bool           ok = true;
-
-	bool need(size_t n) { if (left < n) ok = false; return ok; }
-	uint8_t  u8()  { if (!need(1)) return 0; uint8_t v = p[0]; p += 1; left -= 1; return v; }
-	uint16_t u16() { if (!need(2)) return 0; uint16_t v = static_cast<uint16_t>((p[0] << 8) | p[1]); p += 2; left -= 2; return v; }
-	uint32_t u32() { uint32_t hi = u16(); return (hi << 16) | u16(); }
-	uint64_t u64() { uint64_t hi = u32(); return (hi << 32) | u32(); }
-	void bytes(uint8_t* out, size_t n) { if (!need(n)) return; std::memcpy(out, p, n); p += n; left -= n; }
-};
 
 // ── Crockford base32 ────────────────────────────────────────────────────────
 
@@ -98,6 +79,7 @@ constexpr uint8_t kCodeVersion = 1;
 constexpr uint8_t kFlagV6      = 0x01;
 constexpr uint8_t kFlagSym     = 0x02;
 constexpr uint8_t kFlagLocal   = 0x04;
+constexpr uint8_t kFlagGroup   = 0x08;
 
 uint16_t check16(const uint8_t* d, size_t n) {
 	return static_cast<uint16_t>(crc32(d, n) & 0xffff);
@@ -107,12 +89,13 @@ uint16_t check16(const uint8_t* d, size_t n) {
 
 // ── Peer code ───────────────────────────────────────────────────────────────
 
-std::string encodePeerCode(const PeerInfo& p) {
+std::vector<uint8_t> packPeerInfo(const PeerInfo& p) {
 	std::vector<uint8_t> b;
 	uint8_t flags = 0;
 	if (p.family == AF_INET6) flags |= kFlagV6;
 	if (p.symmetricMapping)   flags |= kFlagSym;
 	if (p.localAddr.valid)    flags |= kFlagLocal;
+	if (p.groupHost)          flags |= kFlagGroup;
 	put8(b, kCodeVersion);
 	put8(b, flags);
 	put8(b, static_cast<uint8_t>(p.natType));
@@ -120,6 +103,53 @@ std::string encodePeerCode(const PeerInfo& p) {
 	putAddr(b, p.publicAddr, p.family);
 	if (p.localAddr.valid) putAddr(b, p.localAddr, p.family);
 	put16(b, static_cast<uint16_t>(p.portDelta));
+	return b;
+}
+
+size_t packedPeerInfoSize(const uint8_t* b, size_t len) {
+	if (len < 2) return 0;
+	const uint8_t flags = b[1];
+	const size_t  alen  = (flags & kFlagV6) ? 18 : 6;
+	return 3 + 4 + alen + ((flags & kFlagLocal) ? alen : 0) + 2;
+}
+
+bool unpackPeerInfo(const uint8_t* b, size_t len, PeerInfo& out, std::string& err) {
+	if (len < 3 || b[0] != kCodeVersion) {
+		err = "not a valid peer code — check for typos (or both sides may need "
+			"the same nat_check version)";
+		return false;
+	}
+	if (len != packedPeerInfoSize(b, len)) {
+		err = "peer code is incomplete — was it cut off when copying?";
+		return false;
+	}
+	const uint8_t flags  = b[1];
+	const int     family = (flags & kFlagV6) ? AF_INET6 : AF_INET;
+	Reader r{b + 2, len - 2};
+	PeerInfo p;
+	p.family           = family;
+	p.symmetricMapping = (flags & kFlagSym) != 0;
+	p.groupHost        = (flags & kFlagGroup) != 0;
+	uint8_t nt = r.u8();
+	if (nt > static_cast<uint8_t>(NatType::Symmetric)) {
+		err = "peer code has an unknown NAT type";
+		return false;
+	}
+	p.natType    = static_cast<NatType>(nt);
+	p.token      = r.u32();
+	p.publicAddr = getAddr(r, family);
+	if (flags & kFlagLocal) p.localAddr = getAddr(r, family);
+	p.portDelta  = static_cast<int16_t>(r.u16());
+	if (!r.ok || !p.publicAddr.valid || p.publicAddr.port == 0 || p.token == 0) {
+		err = "peer code is malformed";
+		return false;
+	}
+	out = p;
+	return true;
+}
+
+std::string encodePeerCode(const PeerInfo& p) {
+	std::vector<uint8_t> b = packPeerInfo(p);
 	put16(b, check16(b.data(), b.size()));
 
 	std::string body = base32(b);
@@ -150,48 +180,25 @@ bool decodePeerCode(const std::string& text, PeerInfo& out, std::string& err) {
 		return false;
 	}
 
-	// The check is over everything before the last two bytes; find the
-	// layout first, since the length depends on the flags.
-	const uint8_t flags  = b[1];
-	const int     family = (flags & kFlagV6) ? AF_INET6 : AF_INET;
-	const size_t  alen   = family == AF_INET6 ? 18 : 6;
-	const size_t  need   = 3 + 4 + alen + ((flags & kFlagLocal) ? alen : 0) + 2 + 2;
+	// The check covers everything before the last two bytes; the length
+	// depends on the flags, so find the layout first.
 	if (b[0] != kCodeVersion) {
 		err = "not a valid peer code — check for typos (or both sides may need "
 			"the same nat_check version)";
 		return false;
 	}
-	if (b.size() < need) {
+	const size_t info = packedPeerInfoSize(b.data(), b.size());
+	if (b.size() < info + 2) {
 		err = "peer code is incomplete — was it cut off when copying?";
 		return false;
 	}
-	b.resize(need); // drop base32 padding bits
-	uint16_t want = static_cast<uint16_t>((b[need - 2] << 8) | b[need - 1]);
-	if (check16(b.data(), need - 2) != want) {
+	b.resize(info + 2); // drop base32 padding bits
+	uint16_t want = static_cast<uint16_t>((b[info] << 8) | b[info + 1]);
+	if (check16(b.data(), info) != want) {
 		err = "peer code checksum mismatch — check for typos";
 		return false;
 	}
-
-	Reader r{b.data() + 2, need - 2};
-	PeerInfo p;
-	p.family           = family;
-	p.symmetricMapping = (flags & kFlagSym) != 0;
-	uint8_t nt = r.u8();
-	if (nt > static_cast<uint8_t>(NatType::Symmetric)) {
-		err = "peer code has an unknown NAT type";
-		return false;
-	}
-	p.natType    = static_cast<NatType>(nt);
-	p.token      = r.u32();
-	p.publicAddr = getAddr(r, family);
-	if (flags & kFlagLocal) p.localAddr = getAddr(r, family);
-	p.portDelta  = static_cast<int16_t>(r.u16());
-	if (!r.ok || !p.publicAddr.valid || p.publicAddr.port == 0) {
-		err = "peer code is malformed";
-		return false;
-	}
-	out = p;
-	return true;
+	return unpackPeerInfo(b.data(), info, out, err);
 }
 
 // ── Wire messages ───────────────────────────────────────────────────────────

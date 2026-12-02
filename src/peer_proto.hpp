@@ -27,12 +27,20 @@ struct PeerInfo {
 	StunAddress publicAddr;               // last mapping seen by STUN
 	StunAddress localAddr;                // LAN address:port (may be invalid)
 	int16_t     portDelta        = 0;     // last mapped port minus the one before
+	bool        groupHost        = false; // code invites to `nat_check group --join`
 };
 
 std::string encodePeerCode(const PeerInfo& p);
 // Accepts the code with or without surrounding text ("Your code: NC1-..."),
 // in any case, with any dashes/spaces. On failure returns false and sets err.
 bool decodePeerCode(const std::string& text, PeerInfo& out, std::string& err);
+
+// The binary form inside a code (without its check), also carried in group
+// messages. packedPeerInfoSize() reads the flags to give the expected length
+// (0 if `len` is too short to tell).
+std::vector<uint8_t> packPeerInfo(const PeerInfo& p);
+size_t packedPeerInfoSize(const uint8_t* b, size_t len);
+bool unpackPeerInfo(const uint8_t* b, size_t len, PeerInfo& out, std::string& err);
 
 // ── Wire messages ──────────────────────────────────────────────────────────
 // Every datagram: "NCPT" | ver(1) | type(1) | flags(1) | 0 | from(4) | to(4) | body
