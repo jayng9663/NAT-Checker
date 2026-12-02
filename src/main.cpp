@@ -4,6 +4,7 @@
 // pool of public STUN servers. See README.md for protocol details.
 
 #include "colors.hpp"
+#include "json.hpp"
 #include "nat_detector.hpp"
 #include "output.hpp"
 #include "term.hpp"
@@ -45,6 +46,7 @@ struct Args {
 	std::vector<std::string> serverSpecs;
 	uint16_t                 defaultPort = 3478;
 	bool                     verbose     = false;
+	bool                     json        = false;
 	ColorMode                color       = ColorMode::Auto;
 	bool                     help        = false;
 	bool                     version     = false;
@@ -73,6 +75,7 @@ Args parseArgs(int argc, char** argv) {
 		if (arg == "-h" || arg == "--help")            a.help = true;
 		else if (arg == "--version")                   a.version = true;
 		else if (arg == "-v" || arg == "--verbose")    a.verbose = true;
+		else if (arg == "--json")                      a.json = true;
 		else if (arg == "--no-color")                  a.color = ColorMode::Never;
 		else if (arg == "-4" || arg == "--ipv4")       a.detect.family = AF_INET;
 		else if (arg == "-6" || arg == "--ipv6")       a.detect.family = AF_INET6;
@@ -108,6 +111,23 @@ int main(int argc, char** argv) {
 
 	if (args.help)    { printUsage(argv[0]); return 0; }
 	if (args.version) { std::cout << "nat_check " NATCHECK_VERSION "\n"; return 0; }
+
+	if (args.json) {
+		if (args.verbose) args.detect.log = &std::cerr;
+		JsonWriter j(std::cout);
+		j.beginObject();
+		j.key("tool").value("nat_check");
+		j.key("version").value(NATCHECK_VERSION);
+		int rc = 0;
+		try {
+			writeResultJson(j, checkNat(args.detect));
+		} catch (const std::exception& ex) {
+			j.key("error").value(ex.what());
+			rc = kExitError;
+		}
+		j.endObject();
+		return rc;
+	}
 
 	if (args.verbose) args.detect.log = &std::cout;
 

@@ -1,6 +1,7 @@
 #include "output.hpp"
 
 #include "colors.hpp"
+#include "json.hpp"
 
 #include <iomanip>
 #include <sys/socket.h>
@@ -111,6 +112,35 @@ void printResult(const NatCheckResult& r) {
 	std::cout << "\n";
 }
 
+void writeResultJson(JsonWriter& j, const NatCheckResult& r) {
+	j.key("ipVersion").value(r.family == AF_INET6 ? 6 : 4);
+	j.key("natType").value(natTypeId(r.type));
+	j.key("natTypeName").value(natTypeName(r.type));
+	j.key("filteringTested").value(r.filteringTested);
+	j.key("tests").beginObject()
+		.key("changeIpAndPort").value(testOutcomeId(r.test2))
+		.key("changePort").value(testOutcomeId(r.test3))
+		.endObject();
+	j.key("publicAddress").value(r.publicAddr);
+	j.key("localAddress").value(r.localAddr);
+	j.key("timeMs").value(r.timeMs);
+	j.key("servers").beginArray();
+	for (const auto& p : r.probes) {
+		j.beginObject();
+		j.key("host").value(p.server.host);
+		j.key("port").value(static_cast<int>(p.server.port));
+		j.key("ip").value(p.resolvedIp);
+		j.key("reachable").value(p.reachable);
+		j.key("mappedAddress").value(p.mappedAddr);
+		if (p.reachable) j.key("latencyMs").value(p.latencyMs);
+		j.key("alternateAddress").value(p.altAddr);
+		if (p.altAddr.valid) j.key("rfc").value(p.rfc5780 ? 5780 : 3489);
+		if (!p.software.empty()) j.key("software").value(p.software);
+		j.endObject();
+	}
+	j.endArray();
+}
+
 static void printPool(const std::vector<StunServer>& pool) {
 	for (const auto& s : pool)
 		std::cout << "    " << s.host << ":" << s.port << "\n";
@@ -126,6 +156,8 @@ void printUsage(const char* prog) {
 		<< "  -6, --ipv6                  Use IPv6\n"
 		<< "  -t, --timeout <ms>          Per-request timeout, 100-30000 (default 2000)\n"
 		<< "  -v, --verbose               Show every request and reply\n"
+		<< "      --json                  Print the result as JSON on stdout (verbose\n"
+		<< "                              output, if any, goes to stderr)\n"
 		<< "      --no-color              Disable colors (also off when not a terminal\n"
 		<< "                              or when NO_COLOR is set)\n"
 		<< "  -h, --help                  Show this help\n"
@@ -143,6 +175,7 @@ void printUsage(const char* prog) {
 		<< "  " << prog << "\n"
 		<< "  " << prog << " -v\n"
 		<< "  " << prog << " -6\n"
+		<< "  " << prog << " --json | jq -r .natType\n"
 		<< "  " << prog << " --server stun.example.com:3478\n\n"
 		<< "Exit status: 0 on success, 1 on error, 2 on bad usage.\n";
 }

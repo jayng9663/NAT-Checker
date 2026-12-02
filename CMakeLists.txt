@@ -38,6 +38,7 @@ find_package(Threads REQUIRED) # parallel DNS lookups
 add_library(natcheck_core STATIC
 	src/address.cpp
 	src/crc32.cpp
+	src/json.cpp
 	src/nat_detector.cpp
 	src/output.cpp
 	src/stun.cpp
@@ -69,6 +70,7 @@ if(NATCHECK_BUILD_TESTS)
 		tests/test_main.cpp
 		tests/test_address.cpp
 		tests/test_crc32.cpp
+		tests/test_json.cpp
 		tests/test_stun.cpp)
 	target_link_libraries(nat_check_tests PRIVATE natcheck_core)
 	add_test(NAME unit COMMAND nat_check_tests)
