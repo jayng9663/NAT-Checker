@@ -9,6 +9,7 @@
 // other, measures each direct link, and gets everyone's results.
 #pragma once
 
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -21,6 +22,11 @@ struct GroupOptions {
 	std::string join;        // room code or NC1- group code; empty = host a group
 	std::string serverAddr;  // host[:port] of a `nat_check serve`
 	std::string name;        // shown to the others; default: this machine's host name
+	// After the results: chat with the members that connected (stdin lines,
+	// sent directly to each of them as plain text). onResult runs first, so
+	// the results are on screen before the chat opens.
+	bool        chat = false;
+	std::function<void(const struct GroupReport&)> onResult;
 };
 
 struct GroupReport {

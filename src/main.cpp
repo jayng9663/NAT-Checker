@@ -17,6 +17,7 @@
 #include "term.hpp"
 
 #include <algorithm>
+#include <unistd.h>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -74,6 +75,8 @@ struct Args {
 	uint16_t                 defaultPort = 3478;
 	bool                     verbose     = false;
 	bool                     json        = false;
+	bool                     hideIp      = false;
+	bool                     noChat      = false;
 	ColorMode                color       = ColorMode::Auto;
 	bool                     help        = false;
 	bool                     version     = false;
@@ -116,6 +119,7 @@ Args parseArgs(int argc, char** argv) {
 		else if (arg == "-v" || arg == "--verbose")    a.verbose = true;
 		else if (arg == "--json")                      a.json = true;
 		else if (arg == "--no-color")                  a.color = ColorMode::Never;
+		else if (arg == "--hide-ip")                   a.hideIp = true;
 		else if (arg == "-4" || arg == "--ipv4")       a.detect.family = AF_INET;
 		else if (arg == "-6" || arg == "--ipv6")       a.detect.family = AF_INET6;
 		else if (arg == "-s" || arg == "--server")     a.serverSpecs.push_back(need());
@@ -139,6 +143,7 @@ Args parseArgs(int argc, char** argv) {
 		else if (arg == "-j" || arg == "--join")       { only(G); a.group.join = need(); }
 		else if (arg == "-S" || arg == "--server-addr"){ only(G); a.group.serverAddr = need(); }
 		else if (arg == "-n" || arg == "--name")       { only(G); a.group.name = need(); }
+		else if (arg == "--no-chat")                   { only(G); a.noChat = true; }
 		else
 			throw UsageError("unknown option: " + arg);
 	}
@@ -257,6 +262,12 @@ int runGroupMode(Args& args) {
 	*opt.peer.ui << CLR_BOLD "  Group test" CLR_RESET " — every pair among up to "
 		<< kMaxGroup << " networks\n\n";
 
+	// Chat after the results, when a person is typing (not with --json).
+	opt.chat = !args.noChat && !args.json && isatty(STDIN_FILENO);
+	bool printed = false;
+	if (!args.json)
+		opt.onResult = [&](const GroupReport& r) { printGroupReport(r); printed = true; };
+
 	GroupReport rep;
 	std::string error;
 	try {
@@ -275,10 +286,8 @@ int runGroupMode(Args& args) {
 		j.endObject();
 	} else if (!error.empty()) {
 		std::cerr << CLR_RED "\nError: " << error << CLR_RESET "\n";
-	} else {
-		printGroupReport(rep);
 	}
-	if (!error.empty()) return kExitError;
+	if (!error.empty() && !printed) return kExitError;
 	return groupAllConnected(rep) ? 0 : kExitNoP2P;
 }
 
@@ -312,6 +321,7 @@ int main(int argc, char** argv) {
 		return kExitUsage;
 	}
 	setupColor(args.color);
+	if (args.hideIp) hideIps();
 
 	if (args.help) {
 		switch (args.mode) {

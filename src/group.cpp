@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <csignal>
+#include <ctime>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -39,6 +41,22 @@ std::string defaultName() {
 	return h.empty() ? "member" : h;
 }
 
+// Pads to `w` columns (left- or right-aligned), counting UTF-8 characters,
+// not bytes.
+size_t columns(const std::string& s) {
+	size_t cols = 0;
+	for (unsigned char c : s) cols += (c & 0xC0) != 0x80;
+	return cols;
+}
+std::string pad(const std::string& s, size_t w) {
+	size_t c = columns(s);
+	return c >= w ? s : s + std::string(w - c, ' ');
+}
+std::string rpad(const std::string& s, size_t w) {
+	size_t c = columns(s);
+	return c >= w ? s : std::string(w - c, ' ') + s;
+}
+
 std::string natLabel(const PeerInfo& p) {
 	if (p.natType != NatType::Unknown) return natTypeName(p.natType);
 	return p.symmetricMapping ? "NAT not detected (symmetric mapping)" : "NAT not detected";
@@ -55,6 +73,8 @@ struct Link {
 	GroupMember              peer;
 	std::vector<PunchTarget> targets;
 	bool        inMembers = false;  // listed by the coordinator
+	uint64_t    lastHeardMs = 0;    // any valid packet from it
+	bool        gone      = false;  // left the chat (Bye, or silent too long)
 	bool        pasted    = false;  // the host pasted this member's code
 	uint64_t    createdMs = 0;
 	uint64_t    nextProbeMs = 0;
@@ -87,6 +107,7 @@ public:
 	void joinHost(const PeerInfo& host);     // server-less joiner
 
 	void run();
+	void chat();
 
 private:
 	// ── coordination
@@ -109,6 +130,13 @@ private:
 	void onDatagram(const uint8_t* buf, ssize_t n, const StunAddress& from);
 	void pump(int waitMs, bool readStdin);
 	void onStdinLine(const std::string& line);
+
+	// ── chat
+	void onChatMsg(const GroupMsg& m, const StunAddress& from);
+	void sendChat(Link& l, GroupType type, uint32_t id = 0, const std::string& text = "");
+	void onChatLine(const std::string& line);
+	void printChat(const std::string& who, const std::string& text, const char* color);
+	std::string chatLabel(uint32_t token) const;
 
 	// ── phases
 	void waitForStart();
@@ -140,6 +168,19 @@ private:
 
 	bool        stdinOpen_ = true;
 	std::string stdinBuf_;
+
+	struct Pending {
+		uint32_t           id = 0;
+		std::string        text;
+		std::set<uint32_t> waiting; // tokens that have not acked yet
+		int                tries = 0;
+		uint64_t           nextMs = 0;
+	};
+	bool                   chatting_ = false;
+	bool                   chatQuit_ = false;
+	uint32_t               chatId_   = 0;
+	std::vector<Pending>   pending_;
+	std::set<std::pair<uint32_t, uint32_t>> seenChat_; // (from, id)
 };
 
 // ── setup ───────────────────────────────────────────────────────────────────
@@ -331,6 +372,7 @@ void Group::onPairMsg(const PeerMsg& m, const StunAddress& from) {
 	Link* lp = link(m.from);
 	if (!lp) return;
 	Link& l = *lp;
+	l.lastHeardMs = msNow();
 
 	if (!l.inbound) {
 		l.inbound = true;
@@ -404,6 +446,10 @@ void Group::onDatagram(const uint8_t* buf, ssize_t n, const StunAddress& from) {
 	}
 	GroupMsg gm;
 	if (!decodeGroupMsg(buf, static_cast<size_t>(n), gm)) return; // STUN etc.
+	if (gm.type == GroupType::Chat || gm.type == GroupType::ChatAck || gm.type == GroupType::Bye) {
+		onChatMsg(gm, from);
+		return;
+	}
 	if (room_ && gm.to == me_.info.token &&
 		(gm.type == GroupType::Hello || gm.type == GroupType::Start || gm.type == GroupType::Report)) {
 		route(room_->onMessage(gm, from, msNow()));
@@ -432,7 +478,8 @@ void Group::pump(int waitMs, bool readStdin) {
 		ssize_t n = ::read(STDIN_FILENO, cbuf, sizeof(cbuf));
 		if (n <= 0) {
 			stdinOpen_ = false;
-			ui_ << "\n  (stdin closed — the group cannot be started from here any more)\n";
+			if (chatting_) chatQuit_ = true;
+			else ui_ << "\n  (stdin closed — the group cannot be started from here any more)\n";
 			return;
 		}
 		stdinBuf_.append(cbuf, static_cast<size_t>(n));
@@ -446,6 +493,7 @@ void Group::pump(int waitMs, bool readStdin) {
 }
 
 void Group::onStdinLine(const std::string& line) {
+	if (chatting_) { onChatLine(line); return; }
 	if (line.find_first_not_of(" \t\r") == std::string::npos) {
 		if (members_.size() < 2) {
 			ui_ << CLR_YELLOW "  Nobody has joined yet." CLR_RESET "\n" << std::flush;
@@ -652,6 +700,191 @@ void Group::shareResults() {
 	rep_.complete = haveAll();
 }
 
+// ── chat ────────────────────────────────────────────────────────────────────
+
+volatile std::sig_atomic_t gInterrupted = 0;
+void onSigint(int) { gInterrupted = 1; }
+
+std::string Group::chatLabel(uint32_t token) const {
+	for (size_t i = 0; i < members_.size(); ++i)
+		if (members_[i].info.token == token) return label(i) + " " + members_[i].name;
+	return "?";
+}
+
+void Group::printChat(const std::string& who, const std::string& text, const char* color) {
+	char hhmm[8] = "--:--";
+	std::time_t t = std::time(nullptr);
+	if (std::tm* tm = std::localtime(&t)) std::strftime(hhmm, sizeof(hhmm), "%H:%M", tm);
+	// \r + erase line: the message replaces the "> " prompt, which is redrawn.
+	ui_ << "\r\033[2K  " CLR_BLUE << hhmm << CLR_RESET " " << color << CLR_BOLD << who
+		<< CLR_RESET ": " << text << "\n> " << std::flush;
+}
+
+void Group::sendChat(Link& l, GroupType type, uint32_t id, const std::string& text) {
+	GroupMsg m;
+	m.type   = type;
+	m.from   = me_.info.token;
+	m.to     = l.peer.info.token;
+	m.chatId = id;
+	m.text   = text;
+	sock_.sendTo(encodeGroupMsg(m), l.addr);
+}
+
+void Group::onChatMsg(const GroupMsg& m, const StunAddress& from) {
+	if (!chatting_ || m.to != me_.info.token) return;
+	Link* l = link(m.from);
+	if (!l || !l->both()) return;
+	(void)from;
+	l->lastHeardMs = msNow();
+	switch (m.type) {
+		case GroupType::Chat:
+			sendChat(*l, GroupType::ChatAck, m.chatId);
+			if (l->gone) {
+				l->gone = false;
+				ui_ << "\r\033[2K  " << chatLabel(m.from) << " is back\n> " << std::flush;
+			}
+			if (seenChat_.insert({m.from, m.chatId}).second && !m.text.empty())
+				printChat(chatLabel(m.from), m.text, CLR_CYAN);
+			break;
+		case GroupType::ChatAck:
+			for (auto& p : pending_)
+				if (p.id == m.chatId) p.waiting.erase(m.from);
+			break;
+		case GroupType::Bye:
+			if (!l->gone) {
+				l->gone = true;
+				ui_ << "\r\033[2K  " CLR_YELLOW << chatLabel(m.from) << " left the chat"
+					CLR_RESET "\n> " << std::flush;
+			}
+			break;
+		default:
+			break;
+	}
+}
+
+void Group::onChatLine(const std::string& raw) {
+	std::string line = sanitizeText(raw);
+	auto start = line.find_first_not_of(' ');
+	if (start == std::string::npos) { ui_ << "> " << std::flush; return; }
+	line = line.substr(start);
+
+	if (line == "/quit" || line == "/exit" || line == "/q") { chatQuit_ = true; return; }
+	if (line == "/who") {
+		for (size_t i = 0; i < members_.size(); ++i) {
+			const auto& gm = members_[i];
+			ui_ << "  " << label(i) << " " << pad(gm.name, 17);
+			if (gm.info.token == me_.info.token) ui_ << CLR_CYAN "you" CLR_RESET;
+			else if (const Link* l = link(gm.info.token))
+				ui_ << (!l->both() ? CLR_RED "no direct path" CLR_RESET
+					: l->gone ? CLR_YELLOW "left" CLR_RESET : CLR_GREEN "in the chat" CLR_RESET);
+			else ui_ << CLR_RED "no direct path" CLR_RESET;
+			ui_ << "\n";
+		}
+		ui_ << "> " << std::flush;
+		return;
+	}
+	if (line[0] == '/') {
+		ui_ << "  Commands: /who (members), /quit (leave)\n> " << std::flush;
+		return;
+	}
+
+	Pending p;
+	p.id   = ++chatId_;
+	p.text = line;
+	for (auto& kv : links_)
+		if (kv.second.both() && !kv.second.gone) p.waiting.insert(kv.first);
+	if (p.waiting.empty()) {
+		ui_ << CLR_YELLOW "  (nobody to send to)" CLR_RESET "\n> " << std::flush;
+		return;
+	}
+	pending_.push_back(p);
+	ui_ << "> " << std::flush;
+}
+
+void Group::chat() {
+	std::vector<std::string> reach, noPath;
+	for (size_t i = 0; i < members_.size(); ++i) {
+		const auto& gm = members_[i];
+		if (gm.info.token == me_.info.token) continue;
+		const Link* l = link(gm.info.token);
+		(l && l->both() ? reach : noPath).push_back(label(i) + " " + gm.name);
+	}
+	auto list = [](const std::vector<std::string>& v) {
+		std::string s;
+		for (size_t i = 0; i < v.size(); ++i) s += (i ? ", " : "") + v[i];
+		return s;
+	};
+	if (reach.empty()) {
+		ui_ << "  (no chat: no member is reachable directly)\n";
+		return;
+	}
+	ui_ << CLR_BOLD "  Chat" CLR_RESET " with " << list(reach)
+		<< " — plain text, sent directly, not encrypted.\n";
+	if (!noPath.empty())
+		ui_ << CLR_YELLOW "  No direct path to " << list(noPath) << ": they won't see your messages."
+			CLR_RESET "\n";
+	ui_ << "  Type a message and press Enter. /who lists members, /quit leaves.\n> " << std::flush;
+
+	chatting_ = true;
+	gInterrupted = 0;
+	auto oldHandler = std::signal(SIGINT, onSigint);
+	const uint64_t t0 = msNow();
+	for (auto& kv : links_) kv.second.lastHeardMs = std::max(kv.second.lastHeardMs, t0);
+	uint64_t nextKeep = t0;
+
+	while (!chatQuit_ && !gInterrupted) {
+		uint64_t now = msNow();
+		// Keep every NAT mapping open, and notice members that went away.
+		if (now >= nextKeep) {
+			for (auto& kv : links_) {
+				Link& l = kv.second;
+				if (!l.both()) continue;
+				sendPair(l, MsgType::Probe, l.addr, ++l.probeSeq);
+				if (!l.gone && now - l.lastHeardMs > 30000) {
+					l.gone = true;
+					ui_ << "\r\033[2K  " CLR_YELLOW << chatLabel(kv.first)
+						<< " stopped answering" CLR_RESET "\n> " << std::flush;
+				}
+			}
+			nextKeep = now + 5000;
+		}
+		// Resend until every recipient acked, 6 tries over ~3 s.
+		for (auto it = pending_.begin(); it != pending_.end();) {
+			Pending& p = *it;
+			if (p.waiting.empty()) { it = pending_.erase(it); continue; }
+			if (now >= p.nextMs) {
+				if (p.tries >= 6) {
+					std::string who;
+					for (uint32_t t : p.waiting) who += (who.empty() ? "" : ", ") + chatLabel(t);
+					ui_ << "\r\033[2K  " CLR_RED "(not delivered to " << who << ")" CLR_RESET
+						"\n> " << std::flush;
+					it = pending_.erase(it);
+					continue;
+				}
+				for (uint32_t t : p.waiting)
+					if (Link* l = link(t)) sendChat(*l, GroupType::Chat, p.id, p.text);
+				++p.tries;
+				p.nextMs = now + 500;
+			}
+			++it;
+		}
+		bool anyone = false;
+		for (const auto& kv : links_) anyone = anyone || (kv.second.both() && !kv.second.gone);
+		if (!anyone && pending_.empty()) {
+			ui_ << "\r\033[2K  Everyone else has left.\n";
+			break;
+		}
+		pump(100, true);
+	}
+
+	for (int i = 0; i < 3; ++i)
+		for (auto& kv : links_)
+			if (kv.second.both() && !kv.second.gone) sendChat(kv.second, GroupType::Bye);
+	std::signal(SIGINT, oldHandler);
+	chatting_ = false;
+	ui_ << "\r\033[2K  Left the chat.\n" << std::flush;
+}
+
 void Group::run() {
 	waitForStart();
 	punchAll();
@@ -771,6 +1004,8 @@ GroupReport runGroup(const GroupOptions& opt) {
 		g.joinHost(hostInfo);
 	}
 	g.run();
+	if (opt.onResult) opt.onResult(rep);
+	if (opt.chat) g.chat();
 	return rep;
 }
 
@@ -785,21 +1020,6 @@ bool groupAllConnected(const GroupReport& r) {
 
 namespace {
 
-// Pads to `w` columns (left- or right-aligned), counting UTF-8 characters,
-// not bytes.
-size_t columns(const std::string& s) {
-	size_t cols = 0;
-	for (unsigned char c : s) cols += (c & 0xC0) != 0x80;
-	return cols;
-}
-std::string pad(const std::string& s, size_t w) {
-	size_t c = columns(s);
-	return c >= w ? s : s + std::string(w - c, ' ');
-}
-std::string rpad(const std::string& s, size_t w) {
-	size_t c = columns(s);
-	return c >= w ? s : std::string(w - c, ' ') + s;
-}
 
 
 const PairResult* pairOf(const GroupReport& r, size_t a, size_t b) {

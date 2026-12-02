@@ -164,6 +164,8 @@ void printUsage(const char* prog) {
 		<< "                              output, if any, goes to stderr)\n"
 		<< "      --no-color              Disable colors (also off when not a terminal\n"
 		<< "                              or when NO_COLOR is set)\n"
+		<< "      --hide-ip               Mask every IPv4/IPv6 address in the output\n"
+		<< "                              (for demos and screenshots; works in every mode)\n"
 		<< "  -h, --help                  Show this help\n"
 		<< "      --version               Show version and exit\n\n"
 		<< "Built-in servers (only those advertising a second address are used for\n"
@@ -205,7 +207,7 @@ void printPeerUsage(const char* prog) {
 		<< "      --spray <n>        Extra ports to try either side of the predicted port\n"
 		<< "                         of a Symmetric peer (default: 16 if needed, else 0)\n"
 		<< "      --no-lan           Don't try the peer's LAN address when on the same NAT\n\n"
-		<< "Common options: -4, -6, -s/--server, -t/--timeout, -v, --json, --no-color\n"
+		<< "Common options: -4, -6, -s/--server, -t/--timeout, -v, --json, --no-color, --hide-ip\n"
 		<< "(with --json, the code and prompts go to stderr and the report to stdout)\n\n"
 		<< "Exit status: 0 two-way path works, 3 no two-way path, 1 error, 2 bad usage.\n";
 }
@@ -228,10 +230,14 @@ void printGroupUsage(const char* prog) {
 		<< "  -j, --join <code>          Join a group: room code or NC1- group code\n"
 		<< "  -S, --server-addr <h[:p]>  Introduction server (default port "
 		<< kDefaultServePort << ")\n"
-		<< "  -n, --name <name>          Name shown to the others (default: host name)\n\n"
+		<< "  -n, --name <name>          Name shown to the others (default: host name)\n"
+		<< "      --no-chat              Exit after the results instead of opening the chat\n\n"
+		<< "After the results, members that connected can chat: type a line and press\n"
+		<< "Enter (plain text, sent directly, not encrypted). /who lists members,\n"
+		<< "/quit leaves. The chat opens only when stdin is a terminal and without --json.\n\n"
 		<< "Also: -l/--local-port, --no-detect, --pings, --interval, --punch-time,\n"
 		<< "--spray, --no-lan (see '" << prog << " peer --help'), and -4, -6, -s, -t, -v,\n"
-		<< "--json, --no-color.\n\n"
+		<< "--json, --no-color, --hide-ip.\n\n"
 		<< "Exit status: 0 every pair connects, 3 some pair does not, 1 error, 2 bad usage.\n";
 }
 
@@ -244,5 +250,6 @@ void printServeUsage(const char* prog) {
 		<< "Options:\n"
 		<< "  -l, --local-port <port>  UDP port to listen on (default " << kDefaultServePort << ")\n"
 		<< "  -4, -6                   IPv4 (default) or IPv6\n"
-		<< "  -v, --verbose            Log every datagram\n";
+		<< "  -v, --verbose            Log every datagram\n"
+		<< "      --hide-ip            Mask member addresses in the log\n";
 }

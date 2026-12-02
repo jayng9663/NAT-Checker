@@ -92,3 +92,6 @@ jobs:
 
       - name: Group test, with and without an introduction server
         run: tests/group_e2e.sh build/nat_check
+
+      - name: Group chat and --hide-ip
+        run: tests/group_chat_e2e.py build/nat_check
