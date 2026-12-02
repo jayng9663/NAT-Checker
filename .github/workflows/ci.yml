@@ -89,3 +89,6 @@ jobs:
 
       - name: Peer test between two local processes
         run: tests/peer_e2e.sh build/nat_check
+
+      - name: Group test, with and without an introduction server
+        run: tests/group_e2e.sh build/nat_check

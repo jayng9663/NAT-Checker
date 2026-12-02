@@ -208,6 +208,8 @@ void Session::waitForPeer(const StunAddress& keepalive) {
 		std::string err;
 		if (!decodePeerCode(opt_.peerCode, rep_.peer, err))
 			throw std::runtime_error("--code: " + err);
+		if (rep_.peer.groupHost)
+			throw std::runtime_error("--code: that is a group code — use 'nat_check group --join'");
 		rep_.havePeer = rep_.peerFromCode = true;
 		return;
 	}
@@ -274,6 +276,10 @@ void Session::waitForPeer(const StunAddress& keepalive) {
 				PeerInfo p;
 				if (!decodePeerCode(one, p, err)) {
 					ui << CLR_RED "  ✗ " << err << CLR_RESET "\n  > " << std::flush;
+					continue;
+				}
+				if (p.groupHost) {
+					ui << CLR_RED "  ✗ That is a group code — use 'nat_check group --join'.\n" CLR_RESET "  > " << std::flush;
 					continue;
 				}
 				if (p.token == rep_.me.token) {

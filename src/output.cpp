@@ -1,6 +1,7 @@
 #include "output.hpp"
 
 #include "colors.hpp"
+#include "group_proto.hpp"
 #include "json.hpp"
 
 #include <iomanip>
@@ -149,7 +150,9 @@ static void printPool(const std::vector<StunServer>& pool) {
 void printUsage(const char* prog) {
 	std::cout << "Usage: " << prog << " [OPTIONS]          detect this network's NAT type\n"
 		<< "       " << prog << " peer [OPTIONS]     test a direct path to another network\n"
-		<< "                                    (see '" << prog << " peer --help')\n\n"
+		<< "       " << prog << " group [OPTIONS]    test every pair in a group of networks\n"
+		<< "       " << prog << " serve [OPTIONS]    introduction server for group tests\n"
+		<< "                                    (each has its own --help)\n\n"
 		<< "Options:\n"
 		<< "  -s, --server <host[:port]>  Extra STUN server, tried first (repeatable)\n"
 		<< "  -p, --port <port>           Port for --server entries without one (default 3478)\n"
@@ -205,4 +208,41 @@ void printPeerUsage(const char* prog) {
 		<< "Common options: -4, -6, -s/--server, -t/--timeout, -v, --json, --no-color\n"
 		<< "(with --json, the code and prompts go to stderr and the report to stdout)\n\n"
 		<< "Exit status: 0 two-way path works, 3 no two-way path, 1 error, 2 bad usage.\n";
+}
+
+void printGroupUsage(const char* prog) {
+	std::cout << "Usage: " << prog << " group [OPTIONS]                  host a group\n"
+		<< "       " << prog << " group --join <code> [OPTIONS]    join one\n\n"
+		<< "Test every pair among up to 8 networks at once: each member hole-punches\n"
+		<< "to every other and measures RTT, jitter and loss in each direction. One\n"
+		<< "member hosts and presses Enter to start; the others join with its code.\n\n"
+		<< "With an introduction server ('" << prog << " serve' on any machine with a public\n"
+		<< "IP), the code is a short room code and nobody pastes anything back:\n\n"
+		<< "  host$ " << prog << " group -S server.example.com      Room code: K7Q-4M2\n"
+		<< "  B$    " << prog << " group -S server.example.com --join K7Q-4M2\n\n"
+		<< "Without one, the host prints an NC1- group code. If the host's NAT is\n"
+		<< "strict, it pastes each joiner's code so its NAT lets the joiner in.\n\n"
+		<< "The server only introduces members and passes results around; test\n"
+		<< "traffic always goes directly between members.\n\n"
+		<< "Group options:\n"
+		<< "  -j, --join <code>          Join a group: room code or NC1- group code\n"
+		<< "  -S, --server-addr <h[:p]>  Introduction server (default port "
+		<< kDefaultServePort << ")\n"
+		<< "  -n, --name <name>          Name shown to the others (default: host name)\n\n"
+		<< "Also: -l/--local-port, --no-detect, --pings, --interval, --punch-time,\n"
+		<< "--spray, --no-lan (see '" << prog << " peer --help'), and -4, -6, -s, -t, -v,\n"
+		<< "--json, --no-color.\n\n"
+		<< "Exit status: 0 every pair connects, 3 some pair does not, 1 error, 2 bad usage.\n";
+}
+
+void printServeUsage(const char* prog) {
+	std::cout << "Usage: " << prog << " serve [OPTIONS]\n\n"
+		<< "Run an introduction server for '" << prog << " group'. Run it on a machine\n"
+		<< "with a public IP whose firewall lets UDP in on the port. It hands out room\n"
+		<< "codes, tells members about each other and passes their results around;\n"
+		<< "it never relays test traffic. Rooms close after 10 minutes idle.\n\n"
+		<< "Options:\n"
+		<< "  -l, --local-port <port>  UDP port to listen on (default " << kDefaultServePort << ")\n"
+		<< "  -4, -6                   IPv4 (default) or IPv6\n"
+		<< "  -v, --verbose            Log every datagram\n";
 }
