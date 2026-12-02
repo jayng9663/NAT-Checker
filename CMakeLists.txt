@@ -91,7 +91,8 @@ if(NATCHECK_BUILD_TESTS)
 		tests/test_group.cpp
 		tests/test_json.cpp
 		tests/test_peer.cpp
-		tests/test_stun.cpp)
+		tests/test_stun.cpp
+		tests/test_term.cpp)
 	target_link_libraries(nat_check_tests PRIVATE natcheck_core)
 	add_test(NAME unit COMMAND nat_check_tests)
 endif()

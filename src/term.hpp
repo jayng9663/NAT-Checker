@@ -5,7 +5,18 @@
 // ANSI escape sequences, so the rest of the code never has to check.
 #pragma once
 
+#include <string>
+
 enum class ColorMode { Auto, Always, Never };
 
 // Auto: color on a stream only if it is a terminal and NO_COLOR is unset.
 void setupColor(ColorMode mode);
+
+// --hide-ip: from now on every IPv4 and IPv6 address written to std::cout or
+// std::cerr has its digits replaced by '*' ("203.0.113.45:5000" →
+// "***.*.***.**:5000"), for demos and screenshots. Lengths are kept, so
+// tables stay aligned. Call after setupColor().
+void hideIps();
+
+// The masking itself, on one piece of text.
+std::string maskIps(const std::string& text);
