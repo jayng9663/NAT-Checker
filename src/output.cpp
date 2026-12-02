@@ -147,8 +147,9 @@ static void printPool(const std::vector<StunServer>& pool) {
 }
 
 void printUsage(const char* prog) {
-	std::cout << "Usage: " << prog << " [OPTIONS]\n\n"
-		<< "Detect the NAT type of this network with STUN.\n\n"
+	std::cout << "Usage: " << prog << " [OPTIONS]          detect this network's NAT type\n"
+		<< "       " << prog << " peer [OPTIONS]     test a direct path to another network\n"
+		<< "                                    (see '" << prog << " peer --help')\n\n"
 		<< "Options:\n"
 		<< "  -s, --server <host[:port]>  Extra STUN server, tried first (repeatable)\n"
 		<< "  -p, --port <port>           Port for --server entries without one (default 3478)\n"
@@ -178,4 +179,30 @@ void printUsage(const char* prog) {
 		<< "  " << prog << " --json | jq -r .natType\n"
 		<< "  " << prog << " --server stun.example.com:3478\n\n"
 		<< "Exit status: 0 on success, 1 on error, 2 on bad usage.\n";
+}
+
+void printPeerUsage(const char* prog) {
+	std::cout << "Usage: " << prog << " peer [OPTIONS]\n\n"
+		<< "Test whether two networks can talk directly over UDP (hole punching),\n"
+		<< "and measure RTT, jitter and loss in each direction. Run it on both sides\n"
+		<< "at the same time and swap the printed codes (by chat, mail, ...):\n\n"
+		<< "  A$ " << prog << " peer          B$ " << prog << " peer\n"
+		<< "     Your code: NC1-...           Your code: NC1-...\n"
+		<< "     > <paste B's code>           > <paste A's code>\n\n"
+		<< "Nothing is relayed: STUN is only used to learn each side's public address.\n"
+		<< "The code holds your public and LAN address, so share it only with the\n"
+		<< "person you are testing with.\n\n"
+		<< "Peer options:\n"
+		<< "  -c, --code <code>      The peer's code (skips the prompt)\n"
+		<< "  -l, --local-port <p>   Bind this local UDP port (default: random)\n"
+		<< "      --no-detect        Skip NAT type detection (faster; less accurate prediction)\n"
+		<< "      --pings <n>        Pings to send once connected (default 20)\n"
+		<< "      --interval <ms>    Time between pings (default 100)\n"
+		<< "      --punch-time <s>   Give up hole punching after this long (default 60)\n"
+		<< "      --spray <n>        Extra ports to try either side of the predicted port\n"
+		<< "                         of a Symmetric peer (default: 16 if needed, else 0)\n"
+		<< "      --no-lan           Don't try the peer's LAN address when on the same NAT\n\n"
+		<< "Common options: -4, -6, -s/--server, -t/--timeout, -v, --json, --no-color\n"
+		<< "(with --json, the code and prompts go to stderr and the report to stdout)\n\n"
+		<< "Exit status: 0 two-way path works, 3 no two-way path, 1 error, 2 bad usage.\n";
 }

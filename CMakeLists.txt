@@ -41,6 +41,8 @@ add_library(natcheck_core STATIC
 	src/json.cpp
 	src/nat_detector.cpp
 	src/output.cpp
+	src/peer.cpp
+	src/peer_proto.cpp
 	src/stun.cpp
 	src/stun_client.cpp
 	src/term.cpp
@@ -71,6 +73,7 @@ if(NATCHECK_BUILD_TESTS)
 		tests/test_address.cpp
 		tests/test_crc32.cpp
 		tests/test_json.cpp
+		tests/test_peer.cpp
 		tests/test_stun.cpp)
 	target_link_libraries(nat_check_tests PRIVATE natcheck_core)
 	add_test(NAME unit COMMAND nat_check_tests)

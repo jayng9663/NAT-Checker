@@ -1,12 +1,15 @@
 // NAT Type Checker for Linux — CLI entry point.
 //
-// Detects the local NAT type by speaking STUN (RFC 3489 / 5389 / 5780) to a
-// pool of public STUN servers. See README.md for protocol details.
+//   nat_check [OPTIONS]        detect this network's NAT type (STUN, RFC 3489/5389/5780)
+//   nat_check peer [OPTIONS]   test a direct UDP path to another network
+//
+// See README.md for protocol details.
 
 #include "colors.hpp"
 #include "json.hpp"
 #include "nat_detector.hpp"
 #include "output.hpp"
+#include "peer.hpp"
 #include "term.hpp"
 
 #include <iostream>
@@ -22,6 +25,7 @@ namespace {
 
 constexpr int kExitError = 1;
 constexpr int kExitUsage = 2;
+constexpr int kExitNoP2P = 3; // peer mode: no two-way path
 
 struct UsageError : std::runtime_error {
 	using std::runtime_error::runtime_error;
@@ -42,8 +46,11 @@ int parseInt(const std::string& opt, const std::string& v, int lo, int hi) {
 }
 
 struct Args {
+	bool                     peerMode    = false;
 	DetectOptions            detect;
+	PeerOptions              peer;
 	std::vector<std::string> serverSpecs;
+	std::vector<std::string> peerOnly;   // peer options seen (error outside peer mode)
 	uint16_t                 defaultPort = 3478;
 	bool                     verbose     = false;
 	bool                     json        = false;
@@ -54,7 +61,11 @@ struct Args {
 
 Args parseArgs(int argc, char** argv) {
 	Args a;
-	for (int i = 1; i < argc; ++i) {
+	int i = 1;
+	if (i < argc && std::string(argv[i]) == "peer") { a.peerMode = true; ++i; }
+	else if (i < argc && std::string(argv[i]) == "detect") { ++i; }
+
+	for (; i < argc; ++i) {
 		std::string arg = argv[i];
 		std::string val;
 		bool hasInline = false;
@@ -71,6 +82,7 @@ Args parseArgs(int argc, char** argv) {
 			if (i + 1 >= argc) throw UsageError(arg + " needs a value");
 			return argv[++i];
 		};
+		auto peerOpt = [&]() { a.peerOnly.push_back(arg); };
 
 		if (arg == "-h" || arg == "--help")            a.help = true;
 		else if (arg == "--version")                   a.version = true;
@@ -84,9 +96,24 @@ Args parseArgs(int argc, char** argv) {
 			a.defaultPort = static_cast<uint16_t>(parseInt(arg, need(), 1, 65535));
 		else if (arg == "-t" || arg == "--timeout")
 			a.detect.timing.timeoutMs = parseInt(arg, need(), 100, 30000);
+		// peer mode
+		else if (arg == "-c" || arg == "--code")       { peerOpt(); a.peer.peerCode = need(); }
+		else if (arg == "-l" || arg == "--local-port") {
+			peerOpt();
+			a.peer.localPort = static_cast<uint16_t>(parseInt(arg, need(), 1, 65535));
+		}
+		else if (arg == "--no-detect")                 { peerOpt(); a.peer.detect = false; }
+		else if (arg == "--no-lan")                    { peerOpt(); a.peer.allowLan = false; }
+		else if (arg == "--pings")                     { peerOpt(); a.peer.pings = parseInt(arg, need(), 1, 10000); }
+		else if (arg == "--interval")                  { peerOpt(); a.peer.intervalMs = parseInt(arg, need(), 10, 10000); }
+		else if (arg == "--punch-time")                { peerOpt(); a.peer.punchSecs = parseInt(arg, need(), 5, 3600); }
+		else if (arg == "--spray")                     { peerOpt(); a.peer.spray = parseInt(arg, need(), 0, 250); }
 		else
 			throw UsageError("unknown option: " + arg);
 	}
+
+	if (!a.peerMode && !a.peerOnly.empty())
+		throw UsageError(a.peerOnly.front() + " only applies to 'nat_check peer'");
 
 	for (const auto& spec : a.serverSpecs) {
 		StunServer s{"", a.defaultPort};
@@ -94,24 +121,25 @@ Args parseArgs(int argc, char** argv) {
 			throw UsageError("--server: cannot parse '" + spec + "' (use host or host:port)");
 		a.detect.extraServers.push_back(s);
 	}
+	a.peer.family       = a.detect.family;
+	a.peer.extraServers = a.detect.extraServers;
+	a.peer.timing       = a.detect.timing;
 	return a;
 }
 
-} // namespace
+void printSettings(const Args& a) {
+	const StunServerList& pools = defaultServers(a.detect.family);
+	std::cout << CLR_BOLD "  STUN servers : " CLR_RESET
+		<< pools.mapping.size() << " for mapping, " << pools.change.size()
+		<< " for filtering tests (see --help)\n";
+	for (const auto& s : a.detect.extraServers)
+		std::cout << CLR_BOLD "  Custom       : " CLR_RESET << s.host << ":" << s.port << "\n";
+	std::cout << CLR_BOLD "  IP version   : " CLR_RESET
+		<< (a.detect.family == AF_INET6 ? "IPv6" : "IPv4") << "\n";
+	std::cout << CLR_BOLD "  Timeout      : " CLR_RESET << a.detect.timing.timeoutMs << " ms\n\n";
+}
 
-int main(int argc, char** argv) {
-	Args args;
-	try {
-		args = parseArgs(argc, argv);
-	} catch (const UsageError& e) {
-		std::cerr << "nat_check: " << e.what() << "\nTry '" << argv[0] << " --help'.\n";
-		return kExitUsage;
-	}
-	setupColor(args.color);
-
-	if (args.help)    { printUsage(argv[0]); return 0; }
-	if (args.version) { std::cout << "nat_check " NATCHECK_VERSION "\n"; return 0; }
-
+int runDetect(Args& args) {
 	if (args.json) {
 		if (args.verbose) args.detect.log = &std::cerr;
 		JsonWriter j(std::cout);
@@ -130,19 +158,9 @@ int main(int argc, char** argv) {
 	}
 
 	if (args.verbose) args.detect.log = &std::cout;
-
 	printBanner();
-	const StunServerList& pools = defaultServers(args.detect.family);
-	std::cout << CLR_BOLD "  STUN servers : " CLR_RESET
-		<< pools.mapping.size() << " for mapping, " << pools.change.size()
-		<< " for filtering tests (see --help)\n";
-	for (const auto& s : args.detect.extraServers)
-		std::cout << CLR_BOLD "  Custom       : " CLR_RESET << s.host << ":" << s.port << "\n";
-	std::cout << CLR_BOLD "  IP version   : " CLR_RESET
-		<< (args.detect.family == AF_INET6 ? "IPv6" : "IPv4") << "\n";
-	std::cout << CLR_BOLD "  Timeout      : " CLR_RESET << args.detect.timing.timeoutMs << " ms\n";
-	std::cout << "\n  Running detection..." << std::endl;
-
+	printSettings(args);
+	std::cout << "  Running detection..." << std::endl;
 	try {
 		printResult(checkNat(args.detect));
 	} catch (const std::exception& ex) {
@@ -150,4 +168,62 @@ int main(int argc, char** argv) {
 		return kExitError;
 	}
 	return 0;
+}
+
+int runPeerMode(Args& args) {
+	// In JSON mode stdout is reserved for the JSON document; everything a
+	// person needs to see (the code, the prompt, progress) goes to stderr.
+	PeerOptions& opt = args.peer;
+	opt.ui = args.json ? &std::cerr : &std::cout;
+	if (args.verbose) opt.log = opt.ui;
+
+	if (!args.json) printBanner();
+	*opt.ui << CLR_BOLD "  Peer-to-peer test" CLR_RESET
+		" — run this on both networks at the same time\n\n";
+
+	PeerReport rep;
+	std::string error;
+	try {
+		rep = runPeer(opt);
+	} catch (const std::exception& ex) {
+		error = ex.what();
+	}
+
+	if (args.json) {
+		JsonWriter j(std::cout);
+		j.beginObject();
+		j.key("tool").value("nat_check");
+		j.key("version").value(NATCHECK_VERSION);
+		if (error.empty()) writePeerJson(j, rep);
+		else j.key("error").value(error);
+		j.endObject();
+	} else if (!error.empty()) {
+		std::cerr << CLR_RED "\nError: " << error << CLR_RESET "\n";
+	} else {
+		printPeerReport(rep);
+	}
+	if (!error.empty()) return kExitError;
+	return rep.inbound && rep.outbound ? 0 : kExitNoP2P;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+	Args args;
+	try {
+		args = parseArgs(argc, argv);
+	} catch (const UsageError& e) {
+		std::cerr << "nat_check: " << e.what() << "\nTry '" << argv[0] << " --help'.\n";
+		return kExitUsage;
+	}
+	setupColor(args.color);
+
+	if (args.help) {
+		if (args.peerMode) printPeerUsage(argv[0]);
+		else printUsage(argv[0]);
+		return 0;
+	}
+	if (args.version) { std::cout << "nat_check " NATCHECK_VERSION "\n"; return 0; }
+
+	return args.peerMode ? runPeerMode(args) : runDetect(args);
 }
