@@ -47,6 +47,16 @@ struct PeerReport {
 	PeerStats      theirs;
 };
 
+// Shared with the group test.
+uint64_t nowUs();          // monotonic clock
+uint32_t randomToken();    // random, never 0
+class UdpSocket;
+// Asks STUN servers with distinct IPs, one after another, for this socket's
+// public mapping: sets me.publicAddr, symmetricMapping and portDelta, and
+// `keepalive` to the server that answered last. Throws if none answers.
+void discoverMapping(UdpSocket& sock, const PeerOptions& opt, PeerInfo& me,
+                     StunAddress& keepalive);
+
 // Runs the whole flow; throws std::runtime_error on fatal errors.
 PeerReport runPeer(const PeerOptions& opt);
 

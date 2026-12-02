@@ -45,6 +45,7 @@ add_library(natcheck_core STATIC
 	src/output.cpp
 	src/peer.cpp
 	src/peer_proto.cpp
+	src/serve.cpp
 	src/stun.cpp
 	src/stun_client.cpp
 	src/term.cpp

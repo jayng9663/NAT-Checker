@@ -20,8 +20,6 @@
 #include <poll.h>
 #include <unistd.h>
 
-namespace {
-
 using Clock = std::chrono::steady_clock;
 
 uint64_t nowUs() {
@@ -36,11 +34,15 @@ uint32_t randomToken() {
 	return t;
 }
 
+namespace {
+
 std::string ms(uint32_t us) {
 	std::ostringstream os;
 	os << std::fixed << std::setprecision(1) << us / 1000.0 << " ms";
 	return os.str();
 }
+
+} // namespace
 
 // Ask STUN servers with distinct IPs, one after another, for this socket's
 // mapping. Sequential on purpose: on a Symmetric NAT the difference between
@@ -77,6 +79,8 @@ void discoverMapping(UdpSocket& sock, const PeerOptions& opt, PeerInfo& me,
 	}
 	if (!me.symmetricMapping) me.portDelta = 0;
 }
+
+namespace {
 
 class Session {
 public:
