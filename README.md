@@ -211,8 +211,9 @@ is strict, it pastes a joiner's code into the chat to let them in.
 - **`/status`** shows every pair's path, RTT, jitter and one-way loss over the
   last minute, merged from everyone's results. Only you see it.
 - `/who` lists members and how you reach them; `/quit` or Ctrl-C leaves.
-- Chat goes directly between members; to a member without a direct path it
-  goes through the server (or host). It is **plain text, not encrypted**.
+- Chat goes directly between members. To a member without a direct path it
+  is relayed by the member that reaches both with the lowest RTT, or else by
+  the server (or host). It is **plain text, not encrypted**.
 - The line you type stays at the bottom; arrow keys, history and UTF-8 work.
 
 | Group option | Meaning |
@@ -222,8 +223,9 @@ is strict, it pastes a joiner's code into the chat to let them in.
 | `-n, --name <name>` | Name the others see (default: host name) |
 | `--duration <s>` | Leave after this long; with `--json`, print the last status (scripts) |
 
-`nat_check serve` takes `-l <port>`. `tests/group_e2e.sh` and
-`tests/group_chat_e2e.py` run group members against a local server.
+`nat_check serve` takes `-l <port>`. `tests/group_e2e.sh`,
+`tests/group_chat_e2e.py` and `tests/group_relay_e2e.py` run group members
+against a local server.
 
 ---
 

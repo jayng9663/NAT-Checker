@@ -692,10 +692,10 @@ The line you are typing stays at the bottom. Messages and notices print above it
 | `→ name joined (NAT type) · n in the room` | a new member; punching to it starts now |
 | `← name left · n in the room` | it said goodbye, or went quiet for 20 s |
 | `✓ direct link to name (path)` | packets go both ways; the path is `public`, `lan`, `predicted` or `peer-reflexive`, as in the peer test |
-| `! lost the direct link to name` | nothing from it for 15 s; chat to it goes through the server meanwhile |
+| `! lost the direct link to name` | nothing from it for 15 s; chat to it is relayed meanwhile |
 | `✗ "text" did not reach name` | six tries over about four seconds, no acknowledgement |
 
-A pair that never gets a direct path gets no notice at all: the chat simply goes through the server for that pair, and `/who` and `/status` show it.
+A pair that never gets a direct path gets no notice at all: their chat is simply relayed, through another member or the server, and `/who` and `/status` show which.
 
 | Key | Action |
 |---|---|
@@ -734,7 +734,7 @@ Wide characters (Chinese, emoji) take two columns and long lines scroll sideways
     C   61.9 ms   62.3 ms         —
 
   Pairs
-    A ↔ B  no path (predicted Likely); both reach C, which could relay for them
+    A ↔ B  no path (predicted Likely); chat via C
     A ↔ C  works   public         RTT 61.8 ms, jitter 0.2 ms, loss A→C 0%  C→A 0%
     B ↔ C  works   public         RTT 62.4 ms, jitter 0.4 ms, loss B→C 0%  C→B 2%
 
@@ -743,10 +743,10 @@ Wide characters (Chinese, emoji) take two columns and long lines scroll sideways
 
 - **Members** are lettered in the order they joined; `(you)` marks your own line.
 - **Round trip**: each row is that member's pings to the column's member, averaged over the last minute. `1-way` means packets got through in one direction only, `✗` not at all.
-- **Pairs**: the path, RTT, jitter, and the loss of **each direction** on its own. When a pair has no path but both can reach a third member, that member is named, because it could relay for them.
+- **Pairs**: the path, RTT, jitter, and the loss of **each direction** on its own. When a pair has no path, `chat via` says what carries their chat: the member both reach with the lowest total RTT, or the server (or host) when no member reaches both.
 - **Footers**: if some member's results have not arrived yet, or are more than 20 s old, a line under the summary says so, since those pairs then show only one side's view.
 
-The A ↔ B pair above is a real case: two machines behind the same home router, which does not hairpin, with different routes to each other's LAN (see [Several interfaces, VPN links, host firewalls](#several-interfaces-vpn-links-host-firewalls)). Both still chatted with each other the whole time, through the server.
+The A ↔ B pair above is a real case: two machines behind the same home router, which does not hairpin, with different routes to each other's LAN (see [Several interfaces, VPN links, host firewalls](#several-interfaces-vpn-links-host-firewalls)). Both still chatted with each other the whole time, through cloud-vm.
 
 ### How it works
 
@@ -762,11 +762,16 @@ The A ↔ B pair above is a real case: two machines behind the same home router,
 | **Jitter** | mean absolute difference between consecutive RTTs in that window |
 | **Loss, peer → me** | of the peer's last 60 Ping sequence numbers (counted back from the highest one seen), how many never arrived |
 
-Every 5 s each member sends its view of all its links (who it hears, who confirmed hearing it, the path, those numbers) to the coordinator, which forwards it to everyone. `/status` combines them: the loss from A to B comes from what B counted, and the loss from B to A from what A counted. So one-way loss works the same way as in the peer test, but over a sliding window instead of a fixed run.
+Every 5 s each member sends its view of all its links (who it hears, who confirmed hearing it, the path, those numbers) to the coordinator, which forwards it to everyone, and also straight to every member it reaches directly, so the picture stays current even without a coordinator. `/status` combines them: the loss from A to B comes from what B counted, and the loss from B to A from what A counted. So one-way loss works the same way as in the peer test, but over a sliding window instead of a fixed run.
 
-**Chat.** A chat line goes **directly** to each member that has a working direct link. For a member without one, it is wrapped in a Relay message and sent to the coordinator, which passes it on. That is the only thing the coordinator ever forwards, and only for members of the same room. Each member acknowledges each line; unacknowledged lines are resent every 600 ms, up to 6 times. Duplicates are shown once.
+**Chat.** A chat line goes **directly** to each member that has a working direct link. For a member without one, it is wrapped in a Relay message and handed to a relay, in this order:
 
-**Leaving.** `/quit` or Ctrl-C sends a Bye directly to every member and to the coordinator (twice, in case one is lost), and everyone sees `← name left` at once. A member whose machine simply disappears is dropped after 20 s. A server closes a room when its last member leaves. If the **host** of a server-less room leaves, the room has no coordinator any more: members with direct links keep chatting, but nobody new can join and nothing can be relayed.
+1. **Another member** that reaches both sides directly. When several do, the one with the lowest total round trip over its two links is picked, from the same shared results `/status` shows, so the choice follows the network as it changes.
+2. **The coordinator** (server or host), when no member reaches both, and also from the third resend of a line on, in case the chosen member just went away.
+
+A relay passes on only whole chat messages (a line, its acknowledgement, a goodbye) from the member that sent the Relay, to a member it reaches directly, and never a second time, so a message cannot loop. Each member acknowledges each line, by the same route in reverse; unacknowledged lines are resent every 600 ms, up to 6 times. Duplicates are shown once. Test traffic is never relayed.
+
+**Leaving.** `/quit` or Ctrl-C sends a Bye directly to every member and to the coordinator (twice, in case one is lost), and everyone sees `← name left` at once. A member whose machine simply disappears is dropped after 20 s. A server closes a room when its last member leaves. If the **host** of a server-less room leaves, the room has no coordinator any more: nobody new can join, but members keep chatting, directly or relayed by another member.
 
 ### The introduction server
 
@@ -795,14 +800,14 @@ Group messages share the peer header (`NCPT`, version 1, type, flags, from token
 | 6 **Welcome** | coordinator → member | none; `from` is the coordinator's token, the room id is the room |
 | 7 **Members** | coordinator → all, every 3 s and on any change | every member's name and peer-code fields, at most 8 |
 | 8 **Start** | — | not used any more; rooms are always open |
-| 9 **Report** | member → coordinator → everyone else, every 5 s | per link: peer token, heard / confirmed / measured flags, path, connect time, the peer test's 7 counters, and Pings expected |
+| 9 **Report** | member → coordinator → everyone else, and member → member directly, every 5 s | per link: peer token, heard / confirmed / measured flags, path, connect time, the peer test's 7 counters, and Pings expected |
 | 10 **Reject** | coordinator → member | no such room, room full, other IP version, server busy |
 | 11 **Chat** | member → member | message id (4), length (2), UTF-8 text, at most 400 bytes |
 | 12 **ChatAck** | member → member | message id |
 | 13 **Bye** | member → members and coordinator | none |
-| 14 **Relay** | member → coordinator → one member | target token (4), length (2), one whole Chat, ChatAck or Bye |
+| 14 **Relay** | member → relaying member or coordinator → one member | target token (4), length (2), one whole Chat, ChatAck or Bye |
 
-Every member checks that a coordinator message comes from the coordinator's address, token and room, and that chat comes from a current member. The coordinator only relays a Chat, ChatAck or Bye whose inner sender is the member that sent the Relay. Chat text is cleaned twice, before sending and on arrival: invalid UTF-8, control characters and terminal escape sequences are removed, so nobody can move your cursor or recolour your screen through the chat. Names are cut to 16 printable ASCII characters.
+Every member checks that a coordinator message comes from the coordinator's address, token and room, and that chat comes from a current member. A relay (member or coordinator) only passes on a Chat, ChatAck or Bye whose inner sender is the member that sent the Relay, and only to a member it reaches directly. Chat text is cleaned twice, before sending and on arrival: invalid UTF-8, control characters and terminal escape sequences are removed, so nobody can move your cursor or recolour your screen through the chat. Names are cut to 16 printable ASCII characters.
 
 ### Scripts and demos
 
@@ -884,7 +889,7 @@ A group run with `--json` (with `--duration` for a script) prints the status at 
 }
 ```
 
-`role` is `host` for whoever opened the room and `member` otherwise; `coordinator` is `server` or `host`. With `--no-detect`, `natType` is `unknown`; with it, a `detection` object like the one above is added. In `pairs`, `rttAbMs` is A's pings to B, `lossAbPct` the loss from A to B, and a value that is not known yet is `null`. `relayVia` names a member both sides can reach when they cannot reach each other, `missingReport` is true when one side's results never arrived, `complete` says whether every member's results were in, and `allConnected` whether every pair had a direct path.
+`role` is `host` for whoever opened the room and `member` otherwise; `coordinator` is `server` or `host`. With `--no-detect`, `natType` is `unknown`; with it, a `detection` object like the one above is added. In `pairs`, `rttAbMs` is A's pings to B, `lossAbPct` the loss from A to B, and a value that is not known yet is `null`. `relayVia` names the member that carries a pair's chat when they cannot reach each other (`null` when that is the server or host), `missingReport` is true when one side's results never arrived, `complete` says whether every member's results were in, and `allConnected` whether every pair had a direct path.
 
 ---
 
@@ -922,7 +927,7 @@ No server with a working second address was usable. The NAT type shown is the mo
 
 ### A group pair shows "no path"
 
-The two members still chat, through the server or host, and the other pairs are unaffected. The usual causes are the ones above: two members behind the **same router** without hairpin support (their LAN path is only tried when they share a public IP, and asymmetric routes or host firewalls can still break it), a carrier-grade NAT, or two Symmetric NATs. `/status` names a third member both can reach when there is one. Probing goes on every 3 s, so a path that opens later, for example after a firewall change, shows up as `✓ direct link to …` without restarting.
+The two members still chat, through another member that reaches both or through the server or host, and the other pairs are unaffected. The usual causes are the ones above: two members behind the **same router** without hairpin support (their LAN path is only tried when they share a public IP, and asymmetric routes or host firewalls can still break it), a carrier-grade NAT, or two Symmetric NATs. `/who` and `/status` show what carries their chat. Probing goes on every 3 s, so a path that opens later, for example after a firewall change, shows up as `✓ direct link to …` without restarting.
 
 ### "could not join" or "no answer from the server"
 
@@ -940,7 +945,7 @@ The two members still chat, through the server or host, and the other pairs are 
 - **Session tokens** are random 32-bit numbers, new for every run; packets with the wrong tokens are dropped. A token is not a cryptographic secret: someone who sees your code could send packets to the test socket while it runs, which could only disturb the measurement.
 - **Traffic**: a few STUN requests, Probes every 200 ms while punching (to at most 256 addresses with port prediction), and the Pings. Nothing is sent to a LAN address unless both sides share a public IP.
 - **Test traffic is never relayed, and nothing is logged.** The only third parties contacted by `nat_check` and `nat_check peer` are the public STUN servers, which see your public IP like any website does.
-- **Group chat is plain text, not encrypted.** It goes directly between members where possible. The coordinator (your own `nat_check serve`, or the host) sees every member's name, addresses, NAT type and link results, and the text of any line it relays. Anyone who learns the room code can join the room while it is open, and joining shows up for everyone. Treat it as a test tool that can also chat, not a private messenger.
+- **Group chat is plain text, not encrypted.** It goes directly between members where possible. The coordinator (your own `nat_check serve`, or the host) sees every member's name, addresses, NAT type and link results, and the text of any line it relays. A member that relays for two others sees the lines it passes on, too. Anyone who learns the room code can join the room while it is open, and joining shows up for everyone. Treat it as a test tool that can also chat, not a private messenger.
 - **Screen safety**: chat text and names from the network are stripped of control characters and escape sequences before they reach your terminal.
 - **Input**: the STUN and peer parsers check every length against the bytes that actually arrived, and both are fuzzed under AddressSanitizer and UndefinedBehaviorSanitizer in CI.
 
@@ -990,7 +995,7 @@ The numbers are the order in each list. With `-6` the mapping pool is Google, Cl
 
 ## Limits
 
-- **No relay for tests.** When no direct path exists, typically between two Symmetric NATs, nat_check says so. Only group chat lines are relayed, through the room's coordinator.
+- **No relay for tests.** When no direct path exists, typically between two Symmetric NATs, nat_check says so. Only group chat lines are relayed, through another member or the room's coordinator.
 - **One LAN address per code.** Machines with several interfaces may need a different local address (see above).
 - **Codes by hand for `peer`.** `nat_check peer` has no rendezvous server; `nat_check group` with `nat_check serve` does.
 - **One coordinator per room.** If a server-less host leaves, nobody new can join that room.
@@ -1039,7 +1044,7 @@ docker run --rm -v "$PWD:/src" -w /src alpine:3.20 sh -c '
 - group messages (round trips, truncation, garbage), names and chat text sanitising, room codes, combining reports into pairs, and the room logic: joining, leaving, limits, relaying
 - the chat line editor (keys, UTF-8 split across reads, history, sideways scrolling) and the `--hide-ip` filter
 
-`tests/peer_e2e.sh build/nat_check` starts two peer processes on one machine that swap codes through stdin and `--code`, and fails unless both report a two-way path. `tests/group_e2e.sh` runs three group members, with a local `nat_check serve` and without one, and checks that every pair connected and was measured. `tests/group_chat_e2e.py` drives two members on pseudo-terminals: messages both ways, a terminal escape that has to be stripped, `/who`, `/status` (and that it does not show up on the other member), `/quit`, Ctrl-C, and `--hide-ip` leaving no address in the output.
+`tests/peer_e2e.sh build/nat_check` starts two peer processes on one machine that swap codes through stdin and `--code`, and fails unless both report a two-way path. `tests/group_e2e.sh` runs three group members, with a local `nat_check serve` and without one, and checks that every pair connected and was measured. `tests/group_chat_e2e.py` drives two members on pseudo-terminals: messages both ways, a terminal escape that has to be stripped, `/who`, `/status` (and that it does not show up on the other member), `/quit`, Ctrl-C, and `--hide-ip` leaving no address in the output. `tests/group_relay_e2e.py` breaks one pair of three on purpose (the test-only `NATCHECK_TEST_DROP` variable), stops the server, and checks that the pair still chats both ways through the third member.
 
 ### CI and releases
 
@@ -1162,7 +1167,7 @@ src/
   term.*              colour on / off, --hide-ip
   crc32.*             CRC-32 for FINGERPRINT and the peer code check
   colors.hpp          ANSI colour macros
-tests/                unit tests (CTest), peer_e2e.sh, group_e2e.sh, group_chat_e2e.py
+tests/                unit tests (CTest), peer and group end-to-end tests
 docs/HOW-IT-WORKS.md  this document
 CMakeLists.txt
 .github/workflows/    ci.yml, release.yml
