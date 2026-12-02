@@ -42,6 +42,7 @@ add_library(natcheck_core STATIC
 	src/group_proto.cpp
 	src/group_room.cpp
 	src/json.cpp
+	src/line_editor.cpp
 	src/nat_detector.cpp
 	src/output.cpp
 	src/peer.cpp
@@ -90,6 +91,7 @@ if(NATCHECK_BUILD_TESTS)
 		tests/test_crc32.cpp
 		tests/test_group.cpp
 		tests/test_json.cpp
+		tests/test_line_editor.cpp
 		tests/test_peer.cpp
 		tests/test_stun.cpp
 		tests/test_term.cpp)
