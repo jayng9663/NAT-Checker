@@ -91,6 +91,11 @@ Exit status: `0` success, `1` error, `2` bad usage, `3` (`peer` only) no two-way
 
 ## Peer-to-peer test (network A ↔ network B)
 
+> The full explanation — NAT and STUN background, every detection step, the
+> peer code byte by byte, the wire protocol, how each number is computed, which
+> NAT pairs connect, JSON reference and troubleshooting — is in
+> **[docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md)**.
+
 `nat_check peer` checks whether two machines on **different networks** can
 talk directly over UDP, the way games, VoIP and WebRTC do. There is no
 server to host and nothing is relayed: public STUN servers only tell each
@@ -184,6 +189,7 @@ src/
   crc32.*            IEEE 802.3 CRC32 (RFC 5389 FINGERPRINT)
   colors.hpp         ANSI color macros
 tests/               offline unit tests (CTest) + peer end-to-end script
+docs/HOW-IT-WORKS.md full technical explanation
 CMakeLists.txt       build configuration
 .github/workflows/   CI (build, unit tests, ASan/UBSan, static, live network) and releases
 ```
@@ -234,6 +240,8 @@ there is no NAT) and is marked with a "Filtering was NOT fully tested" note
 ---
 
 ## How it works
+
+(See [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) for the complete explanation.)
 
 The detector runs a three-phase STUN probe and narrows the NAT type at each step:
 
