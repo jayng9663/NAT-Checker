@@ -1,6 +1,7 @@
 #include "test.hpp"
 
 #include "group_proto.hpp"
+#include "group_room.hpp"
 
 #include <random>
 
@@ -182,4 +183,117 @@ TEST(group_pairs_and_relay_hint) {
 	CHECK(p[2].connected());
 	CHECK(!p[2].measured);
 	CHECK_EQ(p[2].lossAbPct, -1);
+}
+
+namespace {
+
+GroupMsg hello(const GroupMember& m) {
+	GroupMsg h;
+	h.type = GroupType::Hello;
+	h.from = m.info.token;
+	h.self = m;
+	return h;
+}
+
+size_t countFor(const std::vector<Outgoing>& out, uint32_t token, GroupType type) {
+	size_t n = 0;
+	for (const auto& o : out) {
+		GroupMsg g;
+		if (o.toToken == token && decodeGroupMsg(o.data.data(), o.data.size(), g) && g.type == type) ++n;
+	}
+	return n;
+}
+
+} // namespace
+
+TEST(group_room_join_start_report) {
+	GroupMember host = member(1, "203.0.113.5", "host");
+	GroupMember b    = member(2, "198.51.100.7", "b");
+	GroupMember c    = member(3, "198.51.100.9", "c");
+	Room room(77, 1, 1, AF_INET);
+	room.addLocal(host, 0);
+
+	auto out = room.onMessage(hello(b), StunAddress("198.51.100.7", 40000), 100);
+	CHECK_EQ(countFor(out, 2, GroupType::Welcome), 1u);
+	CHECK_EQ(countFor(out, 1, GroupType::Members), 1u); // the host hears about b
+	for (const auto& o : out)
+		if (o.toToken == 1) CHECK(!o.to.valid);        // local delivery
+		else CHECK_EQ(o.to.str(), std::string("198.51.100.7:40000"));
+	room.onMessage(hello(c), StunAddress("198.51.100.9", 40000), 200);
+	CHECK_EQ(room.size(), 3u);
+
+	// A repeated hello is just a keepalive; the address may change.
+	out = room.onMessage(hello(b), StunAddress("198.51.100.7", 40001), 300);
+	CHECK_EQ(room.size(), 3u);
+	CHECK_EQ(countFor(out, 2, GroupType::Welcome), 1u);
+
+	// Only the creator can start; afterwards nobody else can join.
+	GroupMsg st;
+	st.type = GroupType::Start;
+	st.from = 2;
+	CHECK(room.onMessage(st, StunAddress("198.51.100.7", 40001), 400).empty());
+	CHECK(!room.started());
+	out = room.start(500);
+	CHECK(room.started());
+	GroupMsg mm;
+	CHECK(decodeGroupMsg(out.back().data.data(), out.back().data.size(), mm));
+	CHECK(mm.started);
+	CHECK_EQ(mm.members.size(), 3u);
+	CHECK_EQ(mm.members[0].name, std::string("host"));
+	out = room.onMessage(hello(member(4, "198.51.100.10", "late")), StunAddress("198.51.100.10", 1), 600);
+	CHECK_EQ(countFor(out, 4, GroupType::Reject), 1u);
+
+	// A report goes to everyone else; a sender that is behind gets caught up.
+	GroupMsg rb;
+	rb.type = GroupType::Report;
+	rb.from = 2;
+	rb.have = 1;
+	rb.report.member = 2;
+	out = room.onMessage(rb, StunAddress("198.51.100.7", 40001), 700);
+	CHECK_EQ(countFor(out, 1, GroupType::Report), 1u);
+	CHECK_EQ(countFor(out, 3, GroupType::Report), 1u);
+	GroupMsg rc = rb;
+	rc.from = rc.report.member = 3;
+	out = room.onMessage(rc, StunAddress("198.51.100.9", 40000), 800);
+	CHECK_EQ(countFor(out, 3, GroupType::Report), 1u); // b's report, sent back to c
+	// Someone else's report under a wrong sender is ignored.
+	GroupMsg forged = rb;
+	forged.from = 3;
+	CHECK(room.onMessage(forged, StunAddress("198.51.100.9", 40000), 900).empty());
+
+	CHECK(!room.allComplete());
+	for (uint32_t t : {1u, 2u, 3u}) {
+		GroupMsg r;
+		r.type = GroupType::Report;
+		r.from = r.report.member = t;
+		r.have = 3;
+		room.onMessage(r, t == 1 ? StunAddress() : StunAddress("198.51.100.9", 40000), 1000);
+	}
+	CHECK(room.allComplete());
+}
+
+TEST(group_room_limits) {
+	Room room(1, 99, 1, AF_INET);
+	room.addLocal(member(1, "203.0.113.5", "host"), 0);
+	for (uint32_t t = 2; t <= kMaxGroup; ++t)
+		room.onMessage(hello(member(t, "198.51.100.7", "m")), StunAddress("198.51.100.7", 1), 0);
+	CHECK_EQ(room.size(), kMaxGroup);
+	auto out = room.onMessage(hello(member(100, "198.51.100.7", "x")), StunAddress("198.51.100.7", 1), 0);
+	CHECK_EQ(countFor(out, 100, GroupType::Reject), 1u);
+
+	GroupMember v6 = member(101, "198.51.100.7", "v6");
+	v6.info.family     = AF_INET6;
+	v6.info.publicAddr = StunAddress("2001:db8::1", 1);
+	Room r2(2, 99, 1, AF_INET);
+	out = r2.onMessage(hello(v6), StunAddress("2001:db8::1", 1), 0);
+	CHECK_EQ(countFor(out, 101, GroupType::Reject), 1u);
+
+	// Members that go quiet before the start are dropped; the host stays.
+	Room r3(3, 99, 1, AF_INET);
+	r3.addLocal(member(1, "203.0.113.5", "host"), 0);
+	r3.onMessage(hello(member(2, "198.51.100.7", "b")), StunAddress("198.51.100.7", 1), 0);
+	r3.tick(10000);
+	CHECK_EQ(r3.size(), 2u);
+	r3.tick(30000);
+	CHECK_EQ(r3.size(), 1u);
 }

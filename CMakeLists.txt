@@ -39,6 +39,7 @@ add_library(natcheck_core STATIC
 	src/address.cpp
 	src/crc32.cpp
 	src/group_proto.cpp
+	src/group_room.cpp
 	src/json.cpp
 	src/nat_detector.cpp
 	src/output.cpp
