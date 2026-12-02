@@ -30,6 +30,7 @@ LinkReport link(uint32_t peer, bool in, bool out, uint32_t sent, uint32_t pongs,
 	l.stats.pongsReceived = pongs;
 	l.stats.pingsReceived = gotPings;
 	l.stats.rttAvgUs      = rttUs;
+	l.pingsExpected       = l.measured ? sent : 0; // both sides sent the same number here
 	return l;
 }
 
@@ -108,7 +109,7 @@ TEST(group_msg_survives_garbage) {
 	std::mt19937 rng(7);
 	GroupMsg o;
 	for (int i = 0; i < 20000; ++i) {
-		std::vector<uint8_t> b = {'N', 'C', 'P', 'T', 1, static_cast<uint8_t>(5 + rng() % 9)};
+		std::vector<uint8_t> b = {'N', 'C', 'P', 'T', 1, static_cast<uint8_t>(5 + rng() % 10)};
 		size_t n = rng() % 300;
 		for (size_t k = 0; k < n; ++k) b.push_back(static_cast<uint8_t>(rng()));
 		decodeGroupMsg(b.data(), b.size(), o);
@@ -136,6 +137,22 @@ TEST(group_chat_messages) {
 	CHECK(decodeGroupMsg(w.data(), w.size(), o));
 	CHECK(o.type == GroupType::ChatAck);
 	CHECK_EQ(o.chatId, 9u);
+
+	// A relayed message carries another, whole.
+	GroupMsg rl;
+	rl.type        = GroupType::Relay;
+	rl.relayTarget = 5;
+	c.type = GroupType::Chat;
+	c.text = "via the server";
+	rl.relayData   = encodeGroupMsg(c);
+	w = encodeGroupMsg(rl);
+	CHECK(decodeGroupMsg(w.data(), w.size(), o));
+	CHECK(o.type == GroupType::Relay);
+	CHECK_EQ(o.relayTarget, 5u);
+	GroupMsg inner;
+	CHECK(decodeGroupMsg(o.relayData.data(), o.relayData.size(), inner));
+	CHECK_EQ(inner.text, std::string("via the server"));
+	for (size_t n = 0; n < w.size(); ++n) CHECK(!decodeGroupMsg(w.data(), n, o));
 
 	// A forged length past the limit is refused.
 	c.type = GroupType::Chat;
@@ -228,8 +245,9 @@ TEST(group_pairs_and_relay_hint) {
 	p = analyzePairs(m, rep);
 	CHECK(p[2].missingReport);
 	CHECK(p[2].connected());
-	CHECK(!p[2].measured);
-	CHECK_EQ(p[2].lossAbPct, -1);
+	CHECK(p[2].measured);          // b's own pings and what b received
+	CHECK_EQ(p[2].lossAbPct, -1);  // what reached c is unknown
+	CHECK_EQ(p[2].lossBaPct, 0);
 }
 
 namespace {
@@ -335,7 +353,7 @@ TEST(group_room_limits) {
 	out = r2.onMessage(hello(v6), StunAddress("2001:db8::1", 1), 0);
 	CHECK_EQ(countFor(out, 101, GroupType::Reject), 1u);
 
-	// Members that go quiet before the start are dropped; the host stays.
+	// Members that go quiet are dropped; the host stays.
 	Room r3(3, 99, 1, AF_INET);
 	r3.addLocal(member(1, "203.0.113.5", "host"), 0);
 	r3.onMessage(hello(member(2, "198.51.100.7", "b")), StunAddress("198.51.100.7", 1), 0);
@@ -343,4 +361,36 @@ TEST(group_room_limits) {
 	CHECK_EQ(r3.size(), 2u);
 	r3.tick(30000);
 	CHECK_EQ(r3.size(), 1u);
+
+	// Leaving, and chat relayed between members without a direct path.
+	Room r4(4, 99, 1, AF_INET);
+	r4.addLocal(member(1, "203.0.113.5", "host"), 0);
+	r4.onMessage(hello(member(2, "198.51.100.7", "b")), StunAddress("198.51.100.7", 1), 0);
+	r4.onMessage(hello(member(3, "198.51.100.9", "c")), StunAddress("198.51.100.9", 1), 0);
+	GroupMsg chat;
+	chat.type = GroupType::Chat;
+	chat.from = 2;
+	chat.to   = 3;
+	chat.text = "hi";
+	GroupMsg rl;
+	rl.type        = GroupType::Relay;
+	rl.from        = 2;
+	rl.relayTarget = 3;
+	rl.relayData   = encodeGroupMsg(chat);
+	out = r4.onMessage(rl, StunAddress("198.51.100.7", 1), 10);
+	CHECK_EQ(out.size(), 1u);
+	CHECK_EQ(out[0].to.str(), std::string("198.51.100.9:1"));
+	CHECK(out[0].data == rl.relayData);
+	rl.from = 3; // not the inner message's sender
+	CHECK(r4.onMessage(rl, StunAddress("198.51.100.9", 1), 10).empty());
+	rl.from = 2;
+	rl.relayData[5] = static_cast<uint8_t>(GroupType::Hello); // only chat traffic
+	CHECK(r4.onMessage(rl, StunAddress("198.51.100.7", 1), 10).empty());
+
+	GroupMsg bye;
+	bye.type = GroupType::Bye;
+	bye.from = 2;
+	out = r4.onMessage(bye, StunAddress("198.51.100.7", 1), 20);
+	CHECK_EQ(r4.size(), 2u);
+	CHECK_EQ(countFor(out, 3, GroupType::Members), 1u);
 }

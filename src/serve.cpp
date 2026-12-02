@@ -43,8 +43,9 @@ void runServer(const ServeOptions& opt) {
 		if (now >= nextTick) {
 			for (auto it = rooms.begin(); it != rooms.end();) {
 				Room& r = it->second;
-				if (now - r.lastActivityMs() > kRoomIdleMs) {
-					ui << "  " << roomTag(r.id()) << " closed (idle)\n" << std::flush;
+				if (r.size() == 0 || now - r.lastActivityMs() > kRoomIdleMs) {
+					ui << "  " << roomTag(r.id()) << " closed (" << (r.size() ? "idle" : "empty")
+						<< ")\n" << std::flush;
 					byCreator.erase(r.creator());
 					it = rooms.erase(it);
 					continue;
@@ -103,13 +104,12 @@ void runServer(const ServeOptions& opt) {
 		}
 
 		const size_t before  = room->size();
-		const bool   started = room->started();
 		send(room->onMessage(m, from, now));
 		if (room->size() > before)
 			ui << "  " << roomTag(room->id()) << ": " << m.self.name << " (" << from.str()
 				<< ") joined [" << room->size() << "/" << kMaxGroup << "]\n" << std::flush;
-		if (room->started() && !started)
-			ui << "  " << roomTag(room->id()) << ": test started with " << room->size()
-				<< " members\n" << std::flush;
+		if (room->size() < before)
+			ui << "  " << roomTag(room->id()) << ": a member left [" << room->size() << "/"
+				<< kMaxGroup << "]\n" << std::flush;
 	}
 }

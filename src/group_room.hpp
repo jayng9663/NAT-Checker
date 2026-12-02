@@ -26,8 +26,9 @@ public:
 	void addLocal(const GroupMember& m, uint64_t nowMs);
 
 	std::vector<Outgoing> onMessage(const GroupMsg& m, const StunAddress& from, uint64_t nowMs);
-	// Call about once a second: re-sends the member list (it doubles as a
-	// keepalive) and drops members that went quiet before the start.
+	// Call every few seconds: re-sends the member list (it doubles as a
+	// keepalive) and drops members that went quiet. Members may join at any
+	// time; start() is optional and only stops further joins.
 	std::vector<Outgoing> tick(uint64_t nowMs);
 	std::vector<Outgoing> start(uint64_t nowMs);
 

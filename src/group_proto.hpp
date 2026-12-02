@@ -31,7 +31,9 @@ enum class GroupType : uint8_t {
 	Reject  = 10, // coordinator → member: cannot join
 	Chat    = 11, // member → member, direct: a chat line (plain text, not encrypted)
 	ChatAck = 12, // member → member: got chat line `chatId`
-	Bye     = 13, // member → member: leaving the chat
+	Bye     = 13, // member → member and → coordinator: leaving the room
+	Relay   = 14, // member → coordinator: pass `relayData` (a Chat, ChatAck or
+	              // Bye) on to `relayTarget`, which has no direct path to us
 };
 
 constexpr size_t kMaxChatText = 400; // bytes of UTF-8
@@ -61,6 +63,10 @@ struct LinkReport {
 	PathKind  path      = PathKind::None;
 	int       connectMs = -1;
 	PeerStats stats;             // my pings to it, and its pings that reached me
+	// Of its recent pings, how many should have reached me (its highest
+	// sequence number seen, within the window). With stats.pingsReceived
+	// this gives the loss on its way to me.
+	uint32_t  pingsExpected = 0;
 };
 
 struct MemberReport {
@@ -83,6 +89,8 @@ struct GroupMsg {
 	RejectReason reason = RejectReason::NoRoom; // Reject
 	uint32_t     chatId = 0;           // Chat, ChatAck
 	std::string  text;                 // Chat
+	uint32_t     relayTarget = 0;      // Relay
+	std::vector<uint8_t> relayData;    // Relay: one encoded member message
 };
 
 std::vector<uint8_t> encodeGroupMsg(const GroupMsg& m);
@@ -114,7 +122,7 @@ struct PairResult {
 	P2PPrediction prediction;
 	// Round trips, -1 when not measured: a's pings to b, b's pings to a.
 	int64_t    rttAbUs = -1, rttBaUs = -1, jitterUs = -1;
-	int        lossAbPct = -1, lossBaPct = -1; // one way, -1 when unknown
+	int        lossAbPct = -1, lossBaPct = -1; // one way, recent pings; -1 when unknown
 	int        via = -1;               // member both can reach, when they can't directly
 	bool       missingReport = false;  // a's or b's report never arrived
 

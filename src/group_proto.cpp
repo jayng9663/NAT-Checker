@@ -188,6 +188,7 @@ std::vector<uint8_t> encodeGroupMsg(const GroupMsg& m) {
 				put8(b, static_cast<uint8_t>(l.path));
 				put32(b, static_cast<uint32_t>(l.connectMs));
 				putStats(b, l.stats);
+				put32(b, l.pingsExpected);
 			}
 			break;
 		}
@@ -205,6 +206,11 @@ std::vector<uint8_t> encodeGroupMsg(const GroupMsg& m) {
 			put32(b, m.chatId);
 			break;
 		case GroupType::Bye:
+			break;
+		case GroupType::Relay:
+			put32(b, m.relayTarget);
+			put16(b, static_cast<uint16_t>(m.relayData.size()));
+			b.insert(b.end(), m.relayData.begin(), m.relayData.end());
 			break;
 	}
 	return b;
@@ -262,6 +268,7 @@ bool decodeGroupMsg(const uint8_t* buf, size_t len, GroupMsg& out) {
 				l.connectMs = static_cast<int>(r.u32());
 				if (l.connectMs < -1) l.connectMs = -1;
 				l.stats    = getStats(r);
+				l.pingsExpected = r.u32();
 				m.report.links.push_back(l);
 			}
 			break;
@@ -287,6 +294,16 @@ bool decodeGroupMsg(const uint8_t* buf, size_t len, GroupMsg& out) {
 		case 13:
 			m.type = GroupType::Bye;
 			break;
+		case 14: {
+			m.type        = GroupType::Relay;
+			m.relayTarget = r.u32();
+			size_t n      = r.u16();
+			if (n > 1024 || !r.need(n)) return false;
+			m.relayData.assign(r.p, r.p + n);
+			r.p += n;
+			r.left -= n;
+			break;
+		}
 		default:
 			return false;
 	}
@@ -357,11 +374,12 @@ std::vector<PairResult> analyzePairs(const std::vector<GroupMember>& members,
 				p.rttBaUs = ba->stats.rttAvgUs;
 				if (p.jitterUs < 0) p.jitterUs = ba->stats.jitterUs;
 			}
-			if (ab && ba && ab->measured && ba->measured) {
-				p.measured  = true;
-				p.lossAbPct = lossPct(ab->stats.pingsSent, ba->stats.pingsReceived);
-				p.lossBaPct = lossPct(ba->stats.pingsSent, ab->stats.pingsReceived);
-			}
+			// One-way loss is seen by the receiving side.
+			if (ba && ba->pingsExpected)
+				p.lossAbPct = lossPct(ba->pingsExpected, ba->stats.pingsReceived);
+			if (ab && ab->pingsExpected)
+				p.lossBaPct = lossPct(ab->pingsExpected, ab->stats.pingsReceived);
+			p.measured = p.rttAbUs >= 0 || p.rttBaUs >= 0 || p.lossAbPct >= 0 || p.lossBaPct >= 0;
 			out.push_back(p);
 		}
 	}

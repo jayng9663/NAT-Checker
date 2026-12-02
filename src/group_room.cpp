@@ -1,7 +1,7 @@
 #include "group_room.hpp"
 
 namespace {
-constexpr uint64_t kQuietDropMs = 20000; // before the start, a member silent this long leaves
+constexpr uint64_t kQuietDropMs = 20000; // a member silent this long has left
 }
 
 Room::Room(uint32_t id, uint32_t coordToken, uint32_t creator, int family)
@@ -137,6 +137,33 @@ std::vector<Outgoing> Room::onMessage(const GroupMsg& m, const StunAddress& from
 			}
 			break;
 		}
+		case GroupType::Bye:
+			// Leaving the room (the host's own Bye never reaches here).
+			if (sender && !sender->local) {
+				members_.erase(members_.begin() + (sender - members_.data()));
+				lastActivity_ = nowMs;
+				broadcastMembers(out);
+			}
+			break;
+		case GroupType::Relay: {
+			// Chat between members without a direct path. Only whole member
+			// messages from the sender itself, to another member, are passed on.
+			Entry* target = find(m.relayTarget);
+			GroupMsg inner;
+			if (!sender || !target || target == sender) break;
+			if (!decodeGroupMsg(m.relayData.data(), m.relayData.size(), inner)) break;
+			if (inner.type != GroupType::Chat && inner.type != GroupType::ChatAck &&
+				inner.type != GroupType::Bye) break;
+			if (inner.from != m.from || inner.to != m.relayTarget) break;
+			sender->lastSeen = nowMs;
+			if (!sender->local) sender->addr = from;
+			Outgoing o;
+			o.toToken = target->m.info.token;
+			if (!target->local) o.to = target->addr;
+			o.data = m.relayData;
+			out.push_back(o);
+			break;
+		}
 		default:
 			break;
 	}
@@ -145,17 +172,15 @@ std::vector<Outgoing> Room::onMessage(const GroupMsg& m, const StunAddress& from
 
 std::vector<Outgoing> Room::tick(uint64_t nowMs) {
 	std::vector<Outgoing> out;
-	if (!started_) {
-		size_t before = members_.size();
-		for (size_t i = 0; i < members_.size();) {
-			const Entry& e = members_[i];
-			if (!e.local && e.m.info.token != creator_ && nowMs - e.lastSeen > kQuietDropMs)
-				members_.erase(members_.begin() + static_cast<long>(i));
-			else
-				++i;
-		}
-		if (members_.size() != before) lastActivity_ = nowMs;
+	size_t before = members_.size();
+	for (size_t i = 0; i < members_.size();) {
+		const Entry& e = members_[i];
+		if (!e.local && nowMs - e.lastSeen > kQuietDropMs)
+			members_.erase(members_.begin() + static_cast<long>(i));
+		else
+			++i;
 	}
+	if (members_.size() != before) lastActivity_ = nowMs;
 	broadcastMembers(out);
 	return out;
 }
