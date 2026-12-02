@@ -637,9 +637,39 @@ A side has to know the other's address to send first, and it has to send first u
 | **Restricted / Port Restricted / Sym. UDP FW** | Only you paste | **Both** paste | **Both** paste; Difficult with Port Restricted |
 | **Symmetric** | Only you paste | **Both** paste; Difficult with Port Restricted | **Both** paste; Unlikely |
 
+In a group with an introduction server nobody pastes, because the server tells both sides of every pair about each other at the same moment. Without a server, only a host behind a strict NAT has to paste, once per joiner (see [Group chat](#group-chat)).
+
 ## Group chat
 
 `nat_check peer` answers the question for two networks. `nat_check group` answers it for up to eight at once, and wraps it in something people actually leave running: a small chat room. Everyone who joins hole-punches to everyone else, every direct link keeps a light ping going, and `/status` shows the current state of every pair. The chat itself rides on the same links.
+
+Who talks to whom, in a room of three where one pair has no direct path:
+
+```mermaid
+flowchart TB
+    S[("Server or host<br/>(coordinator)")]
+    A["home-pc<br/>A"]
+    C["cloud-vm<br/>C"]
+    B["lab-vm<br/>B"]
+    S -.-|"member list,<br/>results"| A
+    S -.- C
+    S -.- B
+    A <==>|"direct: pings, chat"| C
+    C <==>|"direct: pings, chat"| B
+    A x--x|"no direct path"| B
+    classDef start fill:#34708f,stroke:#7fb6d6,color:#fff
+    classDef step fill:#1f8a7c,stroke:#54cdbb,color:#fff
+    classDef gate fill:#615873,stroke:#a89bbd,color:#fff
+    classDef data fill:#97703f,stroke:#d4ab74,color:#fff
+    classDef discord fill:#5865f2,stroke:#a5adff,color:#fff
+    classDef idle fill:#4a4a55,stroke:#8a8a99,color:#fff
+    classDef fail fill:#d05c40,stroke:#f3937c,color:#fff
+    class S gate
+    class A,B,C step
+    linkStyle 5 stroke:#d05c40,stroke-dasharray:4 4
+```
+
+The coordinator only introduces members and shares their results. Chat between A and B, which cannot reach each other, goes through C, which reaches both.
 
 ### Running it
 
@@ -653,6 +683,40 @@ C$      nat_check group -S server.example.com --join K7Q-4M2
 ```
 
 A room code is six characters, so it is easy to read out. Nobody pastes anything back, whatever their NAT type, because every member already talks to the server and the server tells everyone about everyone at the same moment.
+
+Joining, step by step:
+
+```mermaid
+sequenceDiagram
+    participant A as home-pc
+    participant S as Server
+    participant B as cloud-vm
+    A->>S: Hello (open a room)
+    S-->>A: Welcome, room K7Q-4M2
+    Note over A: chat opens: waiting for others
+    B->>S: Hello (room K7Q-4M2)
+    S-->>B: Welcome
+    S->>A: Members: home-pc, cloud-vm
+    S->>B: Members: home-pc, cloud-vm
+    Note over A,B: both start punching at the same moment
+    par
+        A->>B: Probe every 200 ms
+    and
+        B->>A: Probe every 200 ms
+    end
+    Note over A,B: ✓ direct link
+    loop every second, on every direct link
+        A->>B: Ping
+        B-->>A: Pong
+        B->>A: Ping
+        A-->>B: Pong
+    end
+    loop every 5 s
+        A->>S: Report (my links)
+        S->>B: Report (A's links)
+        A->>B: Report, directly too
+    end
+```
 
 Without a server, the first member **hosts**: it prints a long `NC1-` group code and coordinates the room itself.
 
@@ -746,13 +810,38 @@ Wide characters (Chinese, emoji) take two columns and long lines scroll sideways
 - **Pairs**: the path, RTT, jitter, and the loss of **each direction** on its own. When a pair has no path, `chat via` says what carries their chat: the member both reach with the lowest total RTT, or the server (or host) when no member reaches both.
 - **Footers**: if some member's results have not arrived yet, or are more than 20 s old, a line under the summary says so, since those pairs then show only one side's view.
 
-The A ↔ B pair above is a real case: two machines behind the same home router, which does not hairpin, with different routes to each other's LAN (see [Several interfaces, VPN links, host firewalls](#several-interfaces-vpn-links-host-firewalls)). Both still chatted with each other the whole time, through cloud-vm.
+The A ↔ B pair above is a real case: two machines behind the same home router, which does not hairpin, with different routes to each other's LAN (see [Several interfaces, VPN links, host firewalls](#several-interfaces-vpn-links-host-firewalls)). Their chat still works: cloud-vm reaches both of them, so it carries their lines, and if it left, the server would take over.
 
 ### How it works
 
 **Coordination.** Every room has one coordinator: the server, or the host when there is none. Members send it a Hello every 5 s. It answers with a Welcome, keeps the member list, and sends that list to everyone every 3 s and whenever it changes. A member that has been silent for 20 s is dropped. The coordinator also passes each member's results on to the others. It never takes part in the test.
 
 **Punching.** When a member shows up in the list, every member starts probing it at the same moment, using the same targets as the peer test: the public address, the LAN address only when both share a public IP, and predicted ports for a Symmetric NAT. Because both sides of every pair start together, nobody has to paste a code. Probes go out every 200 ms for `--punch-time` (60 s), then every 3 s for as long as both stay in the room, so a path that opens later is still found.
+
+The life of one link, as each member sees it:
+
+```mermaid
+flowchart TD
+    J(["Member joins"]) --> P["Punching<br/>probe every 200 ms"]
+    P -- "packets both ways" --> UP["Direct link<br/>one ping a second"]
+    P -- "punch time over (60 s)" --> NP["No direct path<br/>probe every 3 s,<br/>chat relayed"]
+    NP -- "packets both ways" --> UP
+    UP -- "nothing for 15 s" --> LOST["Link lost<br/>pings go on,<br/>chat relayed"]
+    LOST -- "packets again" --> UP
+    UP --> L(["Member leaves<br/>Bye, or silent 20 s"])
+    classDef start fill:#34708f,stroke:#7fb6d6,color:#fff
+    classDef step fill:#1f8a7c,stroke:#54cdbb,color:#fff
+    classDef gate fill:#615873,stroke:#a89bbd,color:#fff
+    classDef data fill:#97703f,stroke:#d4ab74,color:#fff
+    classDef discord fill:#5865f2,stroke:#a5adff,color:#fff
+    classDef idle fill:#4a4a55,stroke:#8a8a99,color:#fff
+    classDef fail fill:#d05c40,stroke:#f3937c,color:#fff
+    class J,L start
+    class P step
+    class UP discord
+    class NP fail
+    class LOST data
+```
 
 **Live measurement.** Each direct link carries one Ping a second each way, the same 28-byte Ping and Pong as the peer test. Each side keeps the last 60:
 
@@ -762,7 +851,7 @@ The A ↔ B pair above is a real case: two machines behind the same home router,
 | **Jitter** | mean absolute difference between consecutive RTTs in that window |
 | **Loss, peer → me** | of the peer's last 60 Ping sequence numbers (counted back from the highest one seen), how many never arrived |
 
-Every 5 s each member sends its view of all its links (who it hears, who confirmed hearing it, the path, those numbers) to the coordinator, which forwards it to everyone, and also straight to every member it reaches directly, so the picture stays current even without a coordinator. `/status` combines them: the loss from A to B comes from what B counted, and the loss from B to A from what A counted. So one-way loss works the same way as in the peer test, but over a sliding window instead of a fixed run.
+Every 5 s each member sends its view of all its links (who it hears, who confirmed hearing it, the path, those numbers) to the coordinator, which forwards it to everyone, and also straight to every member it reaches directly, so the picture stays current even without a coordinator. `/status` combines them: the loss from A to B comes from what B counted, and the loss from B to A from what A counted. So one-way loss works the same way as in the peer test, but over a sliding window instead of a fixed run. For example, if the highest Ping number B has seen from A is 130, B expects numbers 71 to 130. If 59 of those 60 arrived, B reports 59 of 60, and `/status` shows a loss of 2% from A to B. A Ping that is merely late still counts once it arrives, and one that never comes drops out of the window a minute later.
 
 **Chat.** A chat line goes **directly** to each member that has a working direct link. For a member without one, it is wrapped in a Relay message and handed to a relay, in this order:
 
@@ -770,6 +859,41 @@ Every 5 s each member sends its view of all its links (who it hears, who confirm
 2. **The coordinator** (server or host), when no member reaches both, and also from the third resend of a line on, in case the chosen member just went away.
 
 A relay passes on only whole chat messages (a line, its acknowledgement, a goodbye) from the member that sent the Relay, to a member it reaches directly, and never a second time, so a message cannot loop. Each member acknowledges each line, by the same route in reverse; unacknowledged lines are resent every 600 ms, up to 6 times. Duplicates are shown once. Test traffic is never relayed.
+
+How one chat line finds its way to one member:
+
+```mermaid
+flowchart TD
+    M(["A chat line for member X"]) --> D{"Direct link<br/>to X working?"}
+    D -- yes --> DIR["Send it directly"]
+    D -- no --> R{"Third try or later,<br/>and coordinator reachable?"}
+    R -- yes --> CO["Relay through the<br/>server or host"]
+    R -- no --> V{"A member reaches<br/>both of us directly?"}
+    V -- yes --> MEM["Relay through the one<br/>with the lowest total RTT"]
+    V -- no --> K{"Coordinator<br/>reachable?"}
+    K -- yes --> CO
+    K -- no --> W["Nothing to send<br/>through this round"]
+    DIR --> ACK{"Acknowledged<br/>by X?"}
+    MEM --> ACK
+    CO --> ACK
+    W --> T6
+    ACK -- yes --> DONE(["Delivered"])
+    ACK -- "no, after 600 ms" --> T6{"6 tries<br/>done?"}
+    T6 -- no --> D
+    T6 -- yes --> FAIL["Shows: did not reach X"]
+    classDef start fill:#34708f,stroke:#7fb6d6,color:#fff
+    classDef step fill:#1f8a7c,stroke:#54cdbb,color:#fff
+    classDef gate fill:#615873,stroke:#a89bbd,color:#fff
+    classDef data fill:#97703f,stroke:#d4ab74,color:#fff
+    classDef discord fill:#5865f2,stroke:#a5adff,color:#fff
+    classDef idle fill:#4a4a55,stroke:#8a8a99,color:#fff
+    classDef fail fill:#d05c40,stroke:#f3937c,color:#fff
+    class M,DONE start
+    class DIR,MEM,CO step
+    class D,R,V,K,ACK,T6 gate
+    class W idle
+    class FAIL fail
+```
 
 **Leaving.** `/quit` or Ctrl-C sends a Bye directly to every member and to the coordinator (twice, in case one is lost), and everyone sees `← name left` at once. A member whose machine simply disappears is dropped after 20 s. A server closes a room when its last member leaves. If the **host** of a server-less room leaves, the room has no coordinator any more: nobody new can join, but members keep chatting, directly or relayed by another member.
 
@@ -1001,7 +1125,7 @@ The numbers are the order in each list. With `-6` the mapping pool is Google, Cl
 - **One coordinator per room.** If a server-less host leaves, nobody new can join that room.
 - **Classic types only.** The two kinds of symmetric mapping in RFC 4787 are both reported as Symmetric.
 - **Simple port prediction.** A fixed delta and a spray window; NATs that pick ports at random defeat it.
-- **One run is one snapshot.** The result describes the NAT's behaviour toward these servers and this peer at that moment.
+- **A detection or peer run is one snapshot.** The result describes the NAT's behaviour toward these servers and this peer at that moment. A group keeps measuring, but its numbers still cover only the last minute.
 
 ---
 
