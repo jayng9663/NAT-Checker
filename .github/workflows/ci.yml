@@ -21,10 +21,33 @@ jobs:
       - name: Build
         run: cmake --build build -j
 
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+
       - name: Smoke test
         run: |
           ./build/nat_check --version
           ./build/nat_check --help
+
+  sanitizers:
+    name: Unit tests (ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y cmake g++
+
+      - name: Configure
+        run: >
+          cmake -S . -B build-san -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"
+
+      - name: Build
+        run: cmake --build build-san -j
+
+      - name: Unit tests
+        run: ctest --test-dir build-san --output-on-failure
 
   build-static:
     name: Static (musl) build
@@ -43,3 +66,35 @@ jobs:
         run: |
           file build-static/nat_check
           file build-static/nat_check | grep -q "statically linked"
+
+  network:
+    name: Live STUN + peer end-to-end
+    runs-on: ubuntu-latest
+    # Depends on public STUN servers and the runner's network: informative,
+    # never blocks a merge.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y cmake g++
+
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+
+      - name: Detect NAT type (JSON)
+        run: ./build/nat_check --json -v
+
+      - name: Peer test between two local processes
+        run: tests/peer_e2e.sh build/nat_check
+
+      - name: Group test, with and without an introduction server
+        run: tests/group_e2e.sh build/nat_check
+
+      - name: Group chat and --hide-ip
+        run: tests/group_chat_e2e.py build/nat_check
+
+      - name: Group chat relayed through another member
+        run: tests/group_relay_e2e.py build/nat_check
