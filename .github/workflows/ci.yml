@@ -66,3 +66,26 @@ jobs:
         run: |
           file build-static/nat_check
           file build-static/nat_check | grep -q "statically linked"
+
+  network:
+    name: Live STUN + peer end-to-end
+    runs-on: ubuntu-latest
+    # Depends on public STUN servers and the runner's network: informative,
+    # never blocks a merge.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y cmake g++
+
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+
+      - name: Detect NAT type (JSON)
+        run: ./build/nat_check --json -v
+
+      - name: Peer test between two local processes
+        run: tests/peer_e2e.sh build/nat_check

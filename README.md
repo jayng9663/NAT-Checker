@@ -8,6 +8,10 @@
 
 A lightweight C++ tool that determines your NAT type by speaking STUN across three RFC generations. It handles classic STUN, modern STUN with Magic Cookie, and full NAT behavior discovery — all from a single binary.
 
+It can also test a **direct connection between two networks**: run
+`nat_check peer` on both sides, swap the short codes it prints, and it
+hole-punches between them and measures RTT, jitter and loss in each direction.
+
 ---
 
 ## Install
@@ -32,6 +36,12 @@ cmake --build build -j
 ./build/nat_check
 ```
 
+Run the offline unit tests (no network needed):
+
+```bash
+ctest --test-dir build --output-on-failure
+```
+
 `nat_check --version` reports `git describe` of the checkout (e.g. `1.1.0-3-gabc1234`);
 outside a git checkout it falls back to the CMake project version, and release
 builds use the tag.
@@ -42,21 +52,117 @@ Optionally install system-wide (`/usr/local/bin` by default):
 sudo cmake --install build
 ```
 
-To reproduce the fully-static release binary (musl/Alpine):
+To reproduce the fully-static release binary, build against musl (for
+example in Alpine). A static *glibc* binary still loads the host's NSS
+modules for DNS and can crash, so configure warns about it.
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DNATCHECK_STATIC=ON
+docker run --rm -v "$PWD:/src" -w /src alpine:3.20 sh -c '
+  apk add --no-cache build-base cmake make &&
+  cmake -S . -B build-static -DCMAKE_BUILD_TYPE=Release -DNATCHECK_STATIC=ON &&
+  cmake --build build-static -j'
 ```
 
 ## Usage
 
 ```bash
-nat_check                 # detect NAT type using the default server pool
-nat_check -v              # verbose, per-test detail
-nat_check --server stun.example.com --port 3478   # try your own server first
-nat_check --help          # options and the built-in server lists
-nat_check --version
+nat_check                          # detect the NAT type (IPv4)
+nat_check -v                       # show every STUN request and reply
+nat_check -6                       # detect over IPv6
+nat_check --server stun.example.com:3478   # try your own server first (repeatable)
+nat_check --json | jq -r .natType  # machine-readable result
+nat_check peer                     # test a direct path to another network (below)
+nat_check --help                   # all options and the built-in server lists
 ```
+
+| Option | Meaning |
+|--------|---------|
+| `-s, --server <host[:port]>` | Extra STUN server, tried first (repeatable; `[v6]:port` works) |
+| `-p, --port <port>` | Port for `--server` entries without one (default 3478) |
+| `-4` / `-6` | IPv4 (default) or IPv6 |
+| `-t, --timeout <ms>` | Per-request timeout (default 2000) |
+| `-v, --verbose` | Trace every request / reply |
+| `--json` | JSON on stdout; verbose trace and prompts go to stderr |
+| `--no-color` | No ANSI colors (also automatic when not a terminal or `NO_COLOR` is set) |
+
+Exit status: `0` success, `1` error, `2` bad usage, `3` (`peer` only) no two-way path.
+
+---
+
+## Peer-to-peer test (network A ↔ network B)
+
+`nat_check peer` checks whether two machines on **different networks** can
+talk directly over UDP, the way games, VoIP and WebRTC do. There is no
+server to host and nothing is relayed: public STUN servers only tell each
+side its own public address.
+
+1. Run `nat_check peer` on both machines at roughly the same time.
+2. Each side prints a code such as `NC1-0420C-QP0VS-1CP03-H0PEB-NG580-4A9SE-G0019-2A`.
+3. Send your code to the other person (chat, mail, ...) and paste theirs at the `>` prompt.
+
+```text
+A$ nat_check peer                        B$ nat_check peer
+  NAT type   : Port Restricted NAT         NAT type   : Full Cone NAT
+  Your code  : NC1-0420D-...               Your code  : NC1-04201-...
+  > NC1-04201-...  (B's code)              > NC1-0420D-...  (A's code)
+```
+
+Then each side prints a report (example values):
+
+```text
+  You  → Peer: works
+  Peer → You : works
+  Path       : 198.51.100.7:51833 (public), connected in 412 ms
+
+  Round trip (your pings)
+    Replies  : 20/20 (0% loss)
+    RTT      : min 31.2 ms / avg 33.0 ms / max 41.8 ms
+    Jitter   : 1.9 ms
+  One-way loss
+    You → Peer: 0% (20/20 pings arrived)
+    Peer → You: 0% (20/20 pings arrived)
+
+  Verdict: Direct P2P works between these two networks.
+```
+
+If one side's packets get through first, the other side does not even need to
+paste: it learns the peer from the first packet. You can also pass the peer's
+code directly with `--code NC1-...`.
+
+What it does:
+
+- **Detects both NAT types** first and predicts the outcome (easy / likely /
+  difficult / unlikely / impossible) before trying.
+- **Hole-punches** to the peer's public address. It tries the LAN address
+  only when both sides share a public IP, so it never sprays someone else's
+  LAN. If the peer has a Symmetric NAT, it also tries **predicted ports** (from
+  the port step measured between two STUN servers) plus `--spray` neighbours.
+- **Keeps the NAT mapping alive** with STUN keepalives while you wait to paste.
+- Reports **each direction separately** (you → peer, peer → you), so a one-way
+  path is visible.
+- Measures **RTT, jitter and one-way loss**: each side sends its own counters
+  to the other, so loss is known per direction, not only for the round trip.
+
+| Peer option | Meaning |
+|-------------|---------|
+| `-c, --code <code>` | The peer's code (skips the prompt) |
+| `-l, --local-port <port>` | Bind a fixed local UDP port |
+| `--no-detect` | Skip NAT type detection (faster, rougher prediction) |
+| `--pings <n>` / `--interval <ms>` | Measurement length (default 20 × 100 ms) |
+| `--punch-time <s>` | Give up hole punching after this long (default 60) |
+| `--spray <n>` | Ports to try either side of a Symmetric peer's predicted port |
+| `--no-lan` | Never use the LAN address, even behind the same NAT |
+
+Notes:
+
+- The code contains your public and LAN address and a random session token.
+  Share it only with the person you are testing with. Packets that do not carry
+  the session tokens are ignored.
+- Testing two machines behind the **same** router only exercises the LAN
+  path, unless you pass `--no-lan`. Many home routers don't support "hairpin" NAT, so
+  `--no-lan` then reports no path, which says nothing about two
+  *different* networks.
+- `tests/peer_e2e.sh build/nat_check` runs a two-process peer test on one host.
 
 ---
 
@@ -64,15 +170,22 @@ nat_check --version
 
 ```
 src/
-  main.cpp          CLI argument parsing + entry point
-  output.{hpp,cpp}  banner / result / usage rendering
-  nat_detector.*    RFC 3489 / 5780 detection algorithm (3-phase)
-  udp_socket.*      RAII UDP socket + hostname resolution
-  stun.*            STUN message builder, parser, types, constants
-  crc32.*           IEEE 802.3 CRC32 (RFC 5389 FINGERPRINT)
-  colors.hpp        ANSI color macros
-CMakeLists.txt      build configuration
-.github/workflows/  CI (build + smoke test) and tagged-release pipelines
+  main.cpp           CLI parsing, `detect` / `peer` dispatch
+  nat_detector.*     RFC 3489 / 5780 detection algorithm (3 phases)
+  stun_client.*      concurrent STUN transactions (retransmit, txID matching)
+  stun.*             STUN message builder / parser (IPv4 + IPv6)
+  peer.*             `nat_check peer`: code exchange, hole punching, measurement
+  peer_proto.*       peer code + wire format, prediction, punch targets (pure)
+  udp_socket.*       RAII UDP socket (IPv4/IPv6), parallel DNS
+  address.*          IP:port type, host:port parsing
+  output.*           banner / result / usage rendering, JSON result
+  json.*             minimal JSON writer
+  term.*             color on/off (strips ANSI codes when disabled)
+  crc32.*            IEEE 802.3 CRC32 (RFC 5389 FINGERPRINT)
+  colors.hpp         ANSI color macros
+tests/               offline unit tests (CTest) + peer end-to-end script
+CMakeLists.txt       build configuration
+.github/workflows/   CI (build, unit tests, ASan/UBSan, static, live network) and releases
 ```
 
 ## Releasing
@@ -92,8 +205,11 @@ git push origin v1.0.0
 | RFC | Name | Key Features |
 |-----|------|--------------|
 | [RFC 3489](https://datatracker.ietf.org/doc/html/rfc3489) | Classic STUN | `CHANGE_REQUEST`, `CHANGED_ADDRESS`, `SOURCE_ADDRESS` |
-| [RFC 5389](https://datatracker.ietf.org/doc/html/rfc5389) | Modern STUN | Mandatory Magic Cookie, `XOR-MAPPED-ADDRESS`, `FINGERPRINT` (CRC32) |
+| [RFC 5389](https://datatracker.ietf.org/doc/html/rfc5389) | Modern STUN | Mandatory Magic Cookie, `XOR-MAPPED-ADDRESS` (IPv4 + IPv6), `FINGERPRINT` (CRC32) |
 | [RFC 5780](https://datatracker.ietf.org/doc/html/rfc5780) | NAT Behavior Discovery | Built on RFC 5389 — adds `OTHER-ADDRESS`, `RESPONSE-ORIGIN` |
+
+The parser is checked against the [RFC 5769](https://datatracker.ietf.org/doc/html/rfc5769)
+test vectors and fuzzed under ASan/UBSan in CI.
 
 ---
 
@@ -109,10 +225,11 @@ git push origin v1.0.0
 | **Symmetric NAT** | Each destination gets a unique mapped port |
 | **UDP Blocked** | UDP traffic is not passing through |
 
-If no STUN server that advertises a second address (`CHANGED-ADDRESS` /
-`OTHER-ADDRESS`) is reachable, filtering cannot be tested. The result is then
+If no STUN server with a *working* second address (`CHANGED-ADDRESS` /
+`OTHER-ADDRESS`) is usable, filtering cannot be tested. The result is then
 the most cautious one (Port Restricted NAT, or Symmetric UDP Firewall when
-there is no NAT) and is marked with a "Filtering was NOT tested" note.
+there is no NAT) and is marked with a "Filtering was NOT fully tested" note
+(`"filteringTested": false` in JSON).
 
 ---
 
@@ -122,7 +239,7 @@ The detector runs a three-phase STUN probe and narrows the NAT type at each step
 
 ```mermaid
 flowchart TD
-    A([Start]) --> B[Phase 1 — probe STUN servers<br/>with distinct IPs]
+    A([Start]) --> B[Phase 1 — probe every server<br/>in parallel, one IP each]
     B --> C{Any server<br/>reachable?}
     C -- No --> UDP[UDP Blocked]
     C -- Yes --> D{Mapped IP == local IP?}
@@ -133,16 +250,17 @@ flowchart TD
     D -- No --> E[Phase 2 — compare mapped<br/>IP:port across servers]
     E --> F{Mapping differs<br/>between servers?}
     F -- Yes --> SYM[Symmetric NAT]
-    F -- No --> G[Phase 3 — find server that<br/>advertises a second address]
-    G --> H{Alternate-address<br/>server found?}
+    F -- No --> G[Phase 3 — pick servers whose<br/>second address is untouched]
+    G --> H{Usable server<br/>found?}
     H -- No --> PRC["Port Restricted NAT<br/>(not tested)"]
-    H -- Yes --> I[Test II — ask for reply<br/>from changed IP + port]
-    I --> J{Reply from a<br/>different IP?}
+    H -- Yes --> I[Tests II + III together:<br/>change IP+port / change port]
+    I --> J{Test II reply from<br/>a different IP?}
     J -- Yes --> FULL[Full Cone NAT]
-    J -- No --> K[Test III — ask for reply<br/>from changed port]
-    K --> L{Reply from a<br/>different port?}
+    J -- No --> L{Test III reply from<br/>a different port?}
     L -- Yes --> RC[Restricted NAT]
-    L -- No --> PRC2[Port Restricted NAT]
+    L -- No --> V[Verify: does the changed<br/>address answer at all?]
+    V -- Yes --> PRC2[Port Restricted NAT]
+    V -- No --> PRC
 
     classDef good fill:#1f7a1f,stroke:#0d3,color:#fff
     classDef warn fill:#8a6d00,stroke:#fc0,color:#fff
@@ -152,10 +270,24 @@ flowchart TD
     class SYM,UDP bad
 ```
 
-Each server is resolved once and every request goes to that exact IP, so a
-host with several A records cannot make a reply look like it came from a
-"changed" address. Tests II and III judge the reply by its real UDP source
-address, not just by whether a reply arrived.
+Details that keep the result honest:
+
+- Each server is resolved once and every request goes to that exact IP, so a
+  host with several A records cannot make a reply look like it came from a
+  "changed" address. Tests II and III judge the reply by its real UDP source
+  address, not just by whether a reply arrived.
+- Replies are matched by STUN transaction ID, so a late reply to an earlier
+  request or a stray packet never counts as an answer.
+- A server is not used for a test if the address its reply would come from was
+  already contacted in Phase 1. Our own NAT would then let that reply in and
+  fake a Full Cone / Restricted result.
+- Tests II and III run at the same time. Neither contacts a new address, so one
+  cannot open a pinhole for the other.
+- A missing reply only counts as "blocked" when that server's changed address
+  is shown to be alive, with a plain request sent *after* all filtering tests.
+  Otherwise the result is marked untested.
+
+Behind a Port Restricted NAT a full run takes about 6 seconds.
 
 ---
 
