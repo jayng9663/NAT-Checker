@@ -108,12 +108,59 @@ TEST(group_msg_survives_garbage) {
 	std::mt19937 rng(7);
 	GroupMsg o;
 	for (int i = 0; i < 20000; ++i) {
-		std::vector<uint8_t> b = {'N', 'C', 'P', 'T', 1, static_cast<uint8_t>(5 + rng() % 6)};
+		std::vector<uint8_t> b = {'N', 'C', 'P', 'T', 1, static_cast<uint8_t>(5 + rng() % 9)};
 		size_t n = rng() % 300;
 		for (size_t k = 0; k < n; ++k) b.push_back(static_cast<uint8_t>(rng()));
 		decodeGroupMsg(b.data(), b.size(), o);
 	}
 	CHECK(true);
+}
+
+TEST(group_chat_messages) {
+	GroupMsg c;
+	c.type   = GroupType::Chat;
+	c.from   = 1;
+	c.to     = 2;
+	c.chatId = 9;
+	c.text   = "hello, 世界 👋";
+	GroupMsg o;
+	auto w = encodeGroupMsg(c);
+	CHECK(decodeGroupMsg(w.data(), w.size(), o));
+	CHECK(o.type == GroupType::Chat);
+	CHECK_EQ(o.chatId, 9u);
+	CHECK_EQ(o.text, std::string("hello, 世界 👋"));
+	for (size_t n = 0; n < w.size(); ++n) CHECK(!decodeGroupMsg(w.data(), n, o));
+
+	c.type = GroupType::ChatAck;
+	w = encodeGroupMsg(c);
+	CHECK(decodeGroupMsg(w.data(), w.size(), o));
+	CHECK(o.type == GroupType::ChatAck);
+	CHECK_EQ(o.chatId, 9u);
+
+	// A forged length past the limit is refused.
+	c.type = GroupType::Chat;
+	c.text = "x";
+	w = encodeGroupMsg(c);
+	w[24] = 0x7f; // length high byte
+	CHECK(!decodeGroupMsg(w.data(), w.size(), o));
+}
+
+TEST(group_chat_text_is_sanitized) {
+	// Terminal escapes, other controls and broken UTF-8 never reach the screen.
+	CHECK_EQ(sanitizeText("hi\x1b[2J\x07 there\r\n"), std::string("hi[2J there"));
+	CHECK_EQ(sanitizeText("a\tb"), std::string("a b"));
+	CHECK_EQ(sanitizeText("caf\xc3\xa9"), std::string("caf\xc3\xa9"));   // é
+	CHECK_EQ(sanitizeText("\xc2\x9b" "31m"), std::string("31m"));            // C1 CSI
+	CHECK_EQ(sanitizeText("\xc0\xafx"), std::string("x"));                // overlong '/'
+	CHECK_EQ(sanitizeText("\xed\xa0\x80y"), std::string("y"));           // surrogate
+	CHECK_EQ(sanitizeText("\xe4\xb8"), std::string(""));                  // cut off
+	std::string longText(500, 'a');
+	CHECK_EQ(sanitizeText(longText).size(), kMaxChatText);
+	std::string wide;
+	for (int i = 0; i < 200; ++i) wide += "世";
+	std::string cut = sanitizeText(wide);
+	CHECK(cut.size() <= kMaxChatText);
+	CHECK_EQ(cut.size() % 3, 0u);
 }
 
 TEST(group_names_are_sanitized) {

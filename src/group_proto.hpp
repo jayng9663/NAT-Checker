@@ -29,7 +29,12 @@ enum class GroupType : uint8_t {
 	Start   = 8,  // host → server: start the test
 	Report  = 9,  // member → coordinator, coordinator → member: one member's results
 	Reject  = 10, // coordinator → member: cannot join
+	Chat    = 11, // member → member, direct: a chat line (plain text, not encrypted)
+	ChatAck = 12, // member → member: got chat line `chatId`
+	Bye     = 13, // member → member: leaving the chat
 };
+
+constexpr size_t kMaxChatText = 400; // bytes of UTF-8
 
 static constexpr uint8_t kHelloCreate = 0x02; // Hello flag: create a new room
 
@@ -76,6 +81,8 @@ struct GroupMsg {
 	uint8_t      have = 0;             // Report: how many reports the sender holds
 	MemberReport report;               // Report
 	RejectReason reason = RejectReason::NoRoom; // Reject
+	uint32_t     chatId = 0;           // Chat, ChatAck
+	std::string  text;                 // Chat
 };
 
 std::vector<uint8_t> encodeGroupMsg(const GroupMsg& m);
@@ -84,6 +91,11 @@ bool decodeGroupMsg(const uint8_t* buf, size_t len, GroupMsg& out);
 // Printable ASCII only, at most kMaxNameLen characters: names come from the
 // network and end up on the terminal.
 std::string sanitizeName(const std::string& s);
+
+// Chat text from the network: valid UTF-8 only, no control characters (C0,
+// DEL, C1; a tab becomes a space), at most kMaxChatText bytes, cut on a
+// character boundary. Invalid bytes are dropped.
+std::string sanitizeText(const std::string& s);
 
 // ── Room codes ─────────────────────────────────────────────────────────────
 // A server room is a random 30-bit number, shown as six Crockford base32

@@ -117,6 +117,39 @@ std::string sanitizeName(const std::string& s) {
 	return out;
 }
 
+std::string sanitizeText(const std::string& s) {
+	std::string out;
+	const auto* p = reinterpret_cast<const unsigned char*>(s.data());
+	const size_t n = s.size();
+	for (size_t i = 0; i < n;) {
+		unsigned char c = p[i];
+		size_t len = 0;
+		uint32_t cp = 0;
+		if (c < 0x80)                { len = 1; cp = c; }
+		else if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; }
+		else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; }
+		else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; }
+		bool ok = len > 0 && i + len <= n;
+		for (size_t k = 1; ok && k < len; ++k) {
+			if ((p[i + k] & 0xC0) != 0x80) ok = false;
+			else cp = (cp << 6) | (p[i + k] & 0x3F);
+		}
+		// Reject overlong forms, surrogates and out-of-range code points.
+		static const uint32_t kMin[5] = {0, 0, 0x80, 0x800, 0x10000};
+		if (ok && (cp < kMin[len] || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))) ok = false;
+		if (!ok) { ++i; continue; }
+		if (cp == '\t') cp = ' ';
+		bool control = cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F);
+		if (!control) {
+			if (out.size() + len > kMaxChatText) break;
+			if (cp == ' ') out += ' ';
+			else out.append(s, i, len);
+		}
+		i += len;
+	}
+	return out;
+}
+
 // ── Messages ───────────────────────────────────────────────────────────────
 
 std::vector<uint8_t> encodeGroupMsg(const GroupMsg& m) {
@@ -160,6 +193,18 @@ std::vector<uint8_t> encodeGroupMsg(const GroupMsg& m) {
 		}
 		case GroupType::Reject:
 			put8(b, static_cast<uint8_t>(m.reason));
+			break;
+		case GroupType::Chat: {
+			std::string t = sanitizeText(m.text);
+			put32(b, m.chatId);
+			put16(b, static_cast<uint16_t>(t.size()));
+			b.insert(b.end(), t.begin(), t.end());
+			break;
+		}
+		case GroupType::ChatAck:
+			put32(b, m.chatId);
+			break;
+		case GroupType::Bye:
 			break;
 	}
 	return b;
@@ -227,6 +272,21 @@ bool decodeGroupMsg(const uint8_t* buf, size_t len, GroupMsg& out) {
 			m.reason = (why >= 1 && why <= 5) ? static_cast<RejectReason>(why) : RejectReason::NoRoom;
 			break;
 		}
+		case 11: {
+			m.type   = GroupType::Chat;
+			m.chatId = r.u32();
+			size_t n = r.u16();
+			if (n > kMaxChatText) return false;
+			m.text = sanitizeText(r.str(n));
+			break;
+		}
+		case 12:
+			m.type   = GroupType::ChatAck;
+			m.chatId = r.u32();
+			break;
+		case 13:
+			m.type = GroupType::Bye;
+			break;
 		default:
 			return false;
 	}
