@@ -39,6 +39,7 @@ enum class GroupType : uint8_t {
 constexpr size_t kMaxChatText = 400; // bytes of UTF-8
 
 static constexpr uint8_t kHelloCreate = 0x02; // Hello flag: create a new room
+static constexpr uint8_t kReportRelays = 0x04; // Report flag: this member relays chat for others
 
 enum class RejectReason : uint8_t { NoRoom = 1, Full = 2, Started = 3, Family = 4, Busy = 5 };
 const char* rejectText(RejectReason r);

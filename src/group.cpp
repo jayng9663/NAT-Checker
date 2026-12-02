@@ -226,6 +226,7 @@ private:
 	// chat
 	void onChatMsg(const GroupMsg& m, const StunAddress& from);
 	void sendMember(uint32_t token, GroupMsg m, bool direct, bool preferCoord = false);
+	void sendRelay(uint32_t token, const GroupMsg& m, uint32_t viaMember); // 0: coordinator
 	uint32_t relayFor(uint32_t token);            // member that carries our chat to it, or 0
 	void onMemberRelay(const GroupMsg& m, const StunAddress& from);
 	void onMemberReport(const GroupMsg& m, const StunAddress& from);
@@ -267,6 +268,8 @@ private:
 	std::vector<GroupMember>     members_;
 	std::map<uint32_t, Link>     links_;
 	std::map<uint32_t, uint64_t> reportAt_;
+	std::set<uint32_t>           canRelay_;   // members that sent us results directly:
+	                                          // a build that also relays for others
 	bool                         waitingShown_ = false;
 
 	struct Pending {
@@ -294,6 +297,7 @@ private:
 		return true;
 	}
 
+	uint64_t    startMs_ = 0;
 	bool        quit_ = false;
 	bool        stdinOpen_ = true;
 	std::string stdinBuf_;
@@ -509,6 +513,7 @@ void Group::sendReport() {
 	reportAt_[me_.info.token]    = msNow();
 	GroupMsg m;
 	m.type   = GroupType::Report;
+	m.flags  = kReportRelays;
 	m.have   = static_cast<uint8_t>(std::min<size_t>(rep_.reports.size(), 255));
 	m.report = rep_.reports[me_.info.token];
 	sendToCoord(m);
@@ -528,6 +533,7 @@ void Group::onMemberReport(const GroupMsg& m, const StunAddress& from) {
 	if (m.to != me_.info.token || !l || !l->inMembers || !(l->addr == from)) return;
 	if (m.report.member != m.from) return;
 	l->lastHeardMs = msNow();
+	canRelay_.insert(m.from);
 	rep_.reports[m.from] = m.report;
 	reportAt_[m.from]    = msNow();
 }
@@ -544,6 +550,26 @@ GroupReport Group::status() {
 	for (const auto& gm : members_) have += r.reports.count(gm.info.token);
 	r.complete = have == members_.size();
 	r.pairs    = analyzePairs(members_, r.reports);
+	for (auto& p : r.pairs) {
+		const uint32_t ta = members_[p.a].info.token, tb = members_[p.b].info.token;
+		if (ta != me_.info.token && tb != me_.info.token) continue;
+		const uint32_t via = relayFor(ta == me_.info.token ? tb : ta);
+		p.via = -1;
+		for (size_t i = 0; via && i < members_.size(); ++i)
+			if (members_[i].info.token == via) p.via = static_cast<int>(i);
+	}
+	// Pairs still within the punch time are "connecting", not failed. A pair
+	// starts punching when its later member joins, as seen from here.
+	const uint64_t punchMs = static_cast<uint64_t>(popt_.punchSecs) * 1000;
+	r.connecting.assign(r.pairs.size(), false);
+	for (size_t i = 0; i < r.pairs.size(); ++i) {
+		uint64_t start = startMs_;
+		for (size_t m : {r.pairs[i].a, r.pairs[i].b}) {
+			const Link* l = link(members_[m].info.token);
+			if (l) start = std::max(start, l->createdMs);
+		}
+		r.connecting[i] = !r.pairs[i].connected() && now - start < punchMs;
+	}
 	return r;
 }
 
@@ -668,17 +694,22 @@ uint32_t Group::relayFor(uint32_t token) {
 		if (at != reportAt_.end() && now - at->second <= kStaleMs) fresh[kv.first] = kv.second;
 	}
 	fresh[me_.info.token] = myReport();
-	size_t me = members_.size(), to = members_.size();
-	for (size_t i = 0; i < members_.size(); ++i) {
-		if (members_[i].info.token == me_.info.token) me = i;
-		if (members_[i].info.token == token) to = i;
+	// Candidates: members that can relay (an older build cannot) and that we
+	// reach directly.
+	std::vector<GroupMember> cand;
+	size_t me = SIZE_MAX, to = SIZE_MAX;
+	for (const auto& gm : members_) {
+		const uint32_t t = gm.info.token;
+		const Link* l = link(t);
+		if (t == me_.info.token) me = cand.size();
+		else if (t == token) to = cand.size();
+		else if (!canRelay_.count(t) || !l || !l->up()) continue;
+		cand.push_back(gm);
 	}
-	if (me == members_.size() || to == members_.size()) return 0;
-	for (const auto& p : analyzePairs(members_, fresh)) {
+	if (me == SIZE_MAX || to == SIZE_MAX) return 0;
+	for (const auto& p : analyzePairs(cand, fresh)) {
 		if (!((p.a == me && p.b == to) || (p.a == to && p.b == me)) || p.via < 0) continue;
-		uint32_t via = members_[static_cast<size_t>(p.via)].info.token;
-		const Link* l = link(via);
-		return l && l->up() ? via : 0;
+		return cand[static_cast<size_t>(p.via)].info.token;
 	}
 	return 0;
 }
@@ -694,19 +725,33 @@ void Group::sendMember(uint32_t token, GroupMsg m, bool direct, bool preferCoord
 		sock_.sendTo(encodeGroupMsg(m), l->addr);
 		return;
 	}
+	const uint32_t via = relayFor(token);
+	if (via && !(preferCoord && coordReachable()) && via != coordToken_) {
+		sendRelay(token, m, via);
+		return;
+	}
+	if (coordReachable()) sendRelay(token, m, 0);
+}
+
+// Wraps `m` (already addressed to `token`) in a Relay, through member
+// `viaMember`, or through the coordinator when 0.
+void Group::sendRelay(uint32_t token, const GroupMsg& m, uint32_t viaMember) {
 	GroupMsg r;
 	r.type        = GroupType::Relay;
 	r.relayTarget = token;
-	r.relayData   = encodeGroupMsg(m);
-	const uint32_t via = relayFor(token);
-	if (via && !(preferCoord && coordReachable()) && via != coordToken_) {
+	GroupMsg inner = m;
+	inner.from     = me_.info.token;
+	inner.to       = token;
+	r.relayData    = encodeGroupMsg(inner);
+	const Link* l  = viaMember ? link(viaMember) : nullptr;
+	if (l && l->up()) {
 		r.from = me_.info.token;
-		r.to   = via;
+		r.to   = viaMember;
 		r.room = roomId_;
-		sock_.sendTo(encodeGroupMsg(r), link(via)->addr);
-		return;
+		sock_.sendTo(encodeGroupMsg(r), l->addr);
+	} else if (coordReachable()) {
+		sendToCoord(r);
 	}
-	if (coordReachable()) sendToCoord(r);
 }
 
 // Another member asks us to pass a chat message on to a member it cannot
@@ -738,16 +783,27 @@ void Group::onChatMsg(const GroupMsg& m, const StunAddress& from) {
 	for (const auto& gm : members_) member = member || gm.info.token == m.from;
 	Link* l = link(m.from);
 	if (!member && !l) return;
-	// Answer the way it came: directly, or back through the coordinator.
+	// Answer the way it came: directly, through the member that relayed
+	// it, or through the coordinator.
 	const bool direct = l && from.valid && l->addr == from;
 	if (direct) l->lastHeardMs = msNow();
+	uint32_t hop = 0; // relaying member
+	if (!direct && from.valid && !(coordAddr_.valid && from == coordAddr_))
+		for (const auto& kv : links_)
+			if (kv.first != m.from && kv.second.up() && kv.second.addr == from) hop = kv.first;
+	auto reply = [&](GroupMsg r) {
+		r.from = me_.info.token;
+		r.to   = m.from;
+		if (direct) sendMember(m.from, r, true);
+		else sendRelay(m.from, r, hop);
+	};
 
 	switch (m.type) {
 		case GroupType::Chat: {
 			GroupMsg ack;
 			ack.type   = GroupType::ChatAck;
 			ack.chatId = m.chatId;
-			sendMember(m.from, ack, direct);
+			reply(ack);
 			if (seenChat_.insert({m.from, m.chatId}).second && !m.text.empty())
 				say(nameOf(m.from), CLR_CYAN, sanitizeText(m.text));
 			break;
@@ -902,6 +958,9 @@ void Group::onDatagram(const uint8_t* buf, ssize_t n, const StunAddress& from) {
 		case GroupType::Start:
 		case GroupType::Report:
 		case GroupType::Relay:
+			if (gm.type == GroupType::Report && (gm.flags & kReportRelays) &&
+				gm.report.member == gm.from && gm.from != coordToken_)
+				canRelay_.insert(gm.from);
 			if (room_ && gm.to == me_.info.token) {
 				route(room_->onMessage(gm, from, msNow()));
 				return;
@@ -975,6 +1034,7 @@ void Group::pump(int waitMs) {
 
 void Group::run() {
 	const uint64_t t0 = msNow();
+	startMs_ = t0;
 	uint64_t nextHello = t0, nextReport = t0 + kReportMs, nextTick = t0;
 	bool hinted = false;
 
@@ -1201,7 +1261,9 @@ void printGroupStatus(std::ostream& os, const GroupReport& r) {
 				cell = "—";
 			} else if (const PairResult* p = pairOf(r, i, j)) {
 				int64_t rtt = i < j ? p->rttAbUs : p->rttBaUs;
-				if (p->connected() && rtt >= 0) { cell = fmtMs(rtt); color = CLR_GREEN; }
+				const size_t pi = static_cast<size_t>(p - r.pairs.data());
+				if (pi < r.connecting.size() && r.connecting[pi]) { cell = "..."; color = CLR_BLUE; }
+				else if (p->connected() && rtt >= 0) { cell = fmtMs(rtt); color = CLR_GREEN; }
 				else if (p->connected())        { cell = "✓";        color = CLR_GREEN; }
 				else if (p->aToB || p->bToA)    { cell = "1-way";    color = CLR_YELLOW; }
 				else                            { cell = "✗";        color = CLR_RED; }
@@ -1213,10 +1275,14 @@ void printGroupStatus(std::ostream& os, const GroupReport& r) {
 
 	os << "\n" CLR_BOLD "  Pairs" CLR_RESET "\n";
 	size_t ok = 0;
-	for (const auto& p : r.pairs) {
+	for (size_t pi = 0; pi < r.pairs.size(); ++pi) {
+		const PairResult& p = r.pairs[pi];
+		const bool connecting = pi < r.connecting.size() && r.connecting[pi];
 		const std::string A = label(p.a), B = label(p.b);
 		os << "    " << A << " ↔ " << B << "  ";
-		if (p.connected()) {
+		if (connecting) {
+			os << CLR_BLUE "connecting..." CLR_RESET;
+		} else if (p.connected()) {
 			++ok;
 			os << CLR_GREEN "works   " CLR_RESET << pad(pathKindId(p.path), 15);
 			int64_t rtt = p.rttAbUs >= 0 ? p.rttAbUs : p.rttBaUs;
@@ -1232,7 +1298,7 @@ void printGroupStatus(std::ostream& os, const GroupReport& r) {
 		} else {
 			os << CLR_RED "no path " CLR_RESET << "(predicted " << p2pVerdictName(p.prediction.verdict) << ")";
 		}
-		if (!p.connected())
+		if (!p.connected() && !connecting)
 			os << CLR_YELLOW "; chat via " << (p.via >= 0 ? label(static_cast<size_t>(p.via))
 				: r.viaServer ? std::string("the server") : std::string("the host")) << CLR_RESET;
 		os << "\n";
@@ -1248,7 +1314,10 @@ void printGroupStatus(std::ostream& os, const GroupReport& r) {
 	}
 	os << "\n  " CLR_BOLD "Direct paths:" CLR_RESET " "
 		<< (ok == r.pairs.size() ? CLR_GREEN : ok ? CLR_YELLOW : CLR_RED)
-		<< ok << " of " << r.pairs.size() << " pairs" CLR_RESET "\n";
+		<< ok << " of " << r.pairs.size() << " pairs" CLR_RESET;
+	const size_t trying = static_cast<size_t>(std::count(r.connecting.begin(), r.connecting.end(), true));
+	if (trying) os << CLR_BLUE ", " << trying << " still connecting" CLR_RESET;
+	os << "\n";
 	if (!missing.empty())
 		os << CLR_YELLOW "  No results yet from " << joinList(missing)
 			<< "; those pairs show only the other side." CLR_RESET "\n";
@@ -1295,6 +1364,8 @@ void writeGroupJson(JsonWriter& j, const GroupReport& r) {
 		j.key("aToB").value(p.aToB);
 		j.key("bToA").value(p.bToA);
 		j.key("connected").value(p.connected());
+		const size_t pi = static_cast<size_t>(&p - r.pairs.data());
+		j.key("connecting").value(pi < r.connecting.size() && r.connecting[pi]);
 		j.key("path").value(pathKindId(p.path));
 		j.key("prediction").value(p2pVerdictId(p.prediction.verdict));
 		optMs("rttAbMs", p.rttAbUs);

@@ -44,6 +44,7 @@ struct GroupReport {
 	std::map<uint32_t, MemberReport> reports; // latest results, by member token
 	std::map<uint32_t, uint64_t>     reportAgeMs;
 	std::vector<PairResult>          pairs;
+	std::vector<bool>                connecting; // per pair: still punching, not failed
 	bool           complete = false; // results from every member
 };
 

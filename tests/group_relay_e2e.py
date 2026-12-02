@@ -7,7 +7,11 @@ pair has no direct path while bravo reaches both. Then the server is
 stopped, and chat between alpha and charlie must still arrive both ways:
 through bravo. /who on alpha must say so. Needs internet access (STUN).
 
-    tests/group_relay_e2e.py build/nat_check
+    tests/group_relay_e2e.py build/nat_check [older-build]
+
+With an older build (one that cannot relay) as bravo, the server stays up
+and alpha and charlie must chat through it instead, acknowledgements
+included.
 """
 import os
 import random
@@ -18,13 +22,14 @@ import tempfile
 import time
 
 BIN = os.path.realpath(sys.argv[1])
+OLD = os.path.realpath(sys.argv[2]) if len(sys.argv) > 2 else None
 TMP = tempfile.mkdtemp()
 procs = []
 
 
-def spawn(name, args, env=None):
+def spawn(name, args, env=None, binary=None):
     out = open(os.path.join(TMP, name + ".out"), "wb")
-    p = subprocess.Popen([BIN] + args, stdin=subprocess.PIPE, stdout=out,
+    p = subprocess.Popen([binary or BIN] + args, stdin=subprocess.PIPE, stdout=out,
                          stderr=subprocess.STDOUT, env={**os.environ, **(env or {})})
     procs.append(p)
     return p, out.name
@@ -60,27 +65,33 @@ def main():
 
     a, aout = spawn("alpha", ["group", "-n", "alpha"] + common, {"NATCHECK_TEST_DROP": "charlie"})
     room = wait(aout, r"Room code *: *([0-9A-Z-]+)").group(1)
-    b, bout = spawn("bravo", ["group", "-n", "bravo", "--join", room] + common)
+    b, bout = spawn("bravo", ["group", "-n", "bravo", "--join", room] + common, binary=OLD)
     wait(aout, r"direct link to bravo")
     c, cout = spawn("charlie", ["group", "-n", "charlie", "--join", room] + common)
     wait(bout, r"direct link to charlie")
     wait(aout, r"charlie joined")
     time.sleep(9)  # punch time over, and a round of shared results
 
-    server.kill()  # from here on only bravo can carry alpha <-> charlie
+    if OLD:
+        via = "the server"
+    else:
+        server.kill()  # from here on only bravo can carry alpha <-> charlie
+        via = "bravo"
     say(a, "/who")
-    wait(aout, r"charlie +.*no direct path, chat via bravo")
-    say(a, "hello charlie via bravo")
-    wait(cout, r"alpha: hello charlie via bravo")
+    wait(aout, r"charlie +.*no direct path, chat via " + via)
+    say(a, "hello charlie via " + via)
+    wait(cout, r"alpha: hello charlie via " + via)
     say(c, "hi alpha")
     wait(aout, r"charlie: hi alpha")
+    time.sleep(5)  # long enough for six unacknowledged tries
     if re.search(r"did not reach", text(aout) + text(cout)):
         sys.exit("a message was reported as not delivered")
     for p in (a, b, c):
         say(p, "/quit")
     for p in (a, b, c):
         p.wait(15)
-    print("relay: alpha and charlie chat through bravo with the server gone")
+    print("relay: alpha and charlie chat through " +
+          ("the server (bravo is an older build)" if OLD else "bravo with the server gone"))
 
 
 try:
